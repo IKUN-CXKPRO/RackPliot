@@ -89,10 +89,21 @@ final class SessionManagementService: ObservableObject {
             diagnostic = "尚未绑定服务"
             return
         }
-        let own = await service.ownSSHSessionID
         do {
             let raw = try await service.racadmExecute("getssninfo")
             let parsed = RACADMClient.parseSessions(raw)
+            // The master may have been rebuilt since it was recorded, which would mark
+            // our own channel as another client's. Fall back to the newest SSH session.
+            var own = await service.ownSSHSessionID
+            if own == nil || !parsed.contains(where: { $0.sessionID == own }) {
+                let newest = parsed
+                    .filter { $0.type.uppercased() == "SSH" }
+                    .compactMap { Int($0.sessionID) }
+                    .max()
+                own = newest.map(String.init)
+                if let own { await service.recordOwnSSHSession(own) }
+            }
+            let ownSSH = own
             sessions = parsed.map { entry in
                 let source: RemoteSession.Source
                 switch entry.type.uppercased() {
@@ -100,7 +111,6 @@ final class SessionManagementService: ObservableObject {
                 case "REDFISH": source = .redfish
                 default: source = .web
                 }
-                let ownSSH = own
                 return RemoteSession(
                     id: "racadm-\(entry.sessionID)",
                     source: source,
@@ -112,8 +122,6 @@ final class SessionManagementService: ObservableObject {
                     clientAddress: entry.clientAddress
                 )
             }
-            // Visible on the page: if the raw output arrives but nothing parses, the
-            // difference shows up here instead of as an empty list.
             let lines = raw.split(separator: "\n").count
             diagnostic = "getssninfo 返回 \(raw.count) 字符 / \(lines) 行 → 解析 \(parsed.count) 条"
         } catch {

@@ -116,7 +116,16 @@ actor iDRACService {
     /// clients. Without it, either this app's own channel or another admin's is closed
     /// indiscriminately.
     /// RACADM session id of the SSH control master owned by this app.
-    private(set) var ownSSHSessionID: String?
+    ///
+    /// Re-recorded whenever the master is rebuilt, so the session list keeps marking
+    /// the right entry as RackPilot's instead of showing it as another client's.
+    var ownSSHSessionID: String? { ownSSHSessionIDStorage }
+    private var ownSSHSessionIDStorage: String?
+
+    /// Records the RACADM session id of this app's SSH channel.
+    func recordOwnSSHSession(_ id: String?) {
+        ownSSHSessionIDStorage = id
+    }
 
     /// RACADM client backed by the persistent SSH control master.
     var racadm: RACADMClient { racadmClient }
@@ -173,7 +182,7 @@ actor iDRACService {
             _ = try await racadm.execute("getversion", timeout: 45)
             // The newest SSH session is the master just created.
             let sessions = try await racadm.sessions().filter { $0.type == "SSH" }
-            ownSSHSessionID = sessions.max { lhs, rhs in
+            ownSSHSessionIDStorage = sessions.max { lhs, rhs in
                 (Int(lhs.sessionID) ?? 0) < (Int(rhs.sessionID) ?? 0)
             }?.sessionID
             summary.append("SSH 通道")
