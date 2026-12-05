@@ -74,6 +74,7 @@ struct RootView: View {
             case .network: NetworkView()
             case .users: UsersView()
             case .sessions: SessionsView()
+            case .racadm: RACADMConsoleView()
             case .alerts: AlertsView()
             case .virtualMedia: VirtualMediaView()
             case .firmware: FirmwareView()
