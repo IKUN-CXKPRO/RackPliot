@@ -62,7 +62,7 @@ struct FanControlView: View {
             Text("""
             将关闭 Dell 自动散热控制，并把全部风扇固定为 \(Int(manualPercent))%。
 
-            手动控制期间 Dell 的自动保护不再生效。RackPilot 退出、休眠或失去连接时会尝试恢复自动控制。
+            手动控制期间 Dell 的自动保护不再生效。转速会一直保持，直到你手动恢复自动控制。
             """)
         }
         .confirmationDialog("恢复自动控制", isPresented: $pendingRestore) {
@@ -238,9 +238,9 @@ struct FanControlView: View {
     private var limitationNotice: some View {
         BannerView(
             message: """
-            自定义温控依赖这台 Mac 持续在线。RackPilot 退出、崩溃、休眠或网络中断时，\
-            策略将停止应用；RackPilot 能控制的退出路径都会恢复 Dell 自动控制，\
-            但断电或系统崩溃无法覆盖。因此这不是无人值守的散热方案，仅适合有人在场时使用。
+            自定义温控依赖这台 Mac 持续在线。RackPilot 退出、休眠或网络中断时策略会停止应用，\
+            风扇保持在最后一次设定的转速，不会自动回到 Dell 控制。\
+            因此这不是无人值守的散热方案，仅适合有人在场时使用。
             """,
             kind: .info
         )
@@ -329,18 +329,21 @@ final class FanControlViewModel: ObservableObject {
         }
     }
 
+    /// Applies or stops the software curve.
+    ///
+    /// Disabling the curve leaves the current fan speed in place; the fans only return
+    /// to Dell automatic control when the user asks for it.
     func policyDidChange(enabled: Bool) {
-        if !enabled {
-            Task { await restoreAutomatic() }
-        }
+        _ = enabled
     }
 
-    /// Stops polling and restores automatic control if RackPilot was in manual mode.
+    /// Stops polling.
+    ///
+    /// The fan mode is deliberately left untouched: navigating away must not silently
+    /// switch the fans back to automatic control. Restoring automatic control is an
+    /// explicit action the user takes.
     func stop() {
         pollTask?.cancel()
         pollTask = nil
-        if isManual {
-            Task { await restoreAutomatic() }
-        }
     }
 }

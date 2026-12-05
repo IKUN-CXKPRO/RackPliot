@@ -144,19 +144,23 @@ actor FanPolicyEngine {
     ///   - temperatures: current readings in Celsius, keyed by `FanCurveSource`.
     /// - Returns: the applied speed, or `nil` when automatic control is in effect.
     func tick(policy: FanControlPolicy, temperatures: [FanCurveSource: Double]) async -> Int? {
+        // A disabled policy changes nothing at all. Reverting to automatic control here
+        // is what made the fans snap back to Dell's curve whenever the user left the
+        // page or turned the curve off; the mode is now only changed on an explicit
+        // request.
         guard policy.isEnabled else {
-            await restoreAutomatic(reason: .userDisabled)
             return nil
         }
 
-        // Sensor protection: without a usable reading there is nothing to control.
+        // Sensor protection: without a usable reading there is nothing to compute, so
+        // leave the fans exactly where they are.
         let selected = selectedTemperature(policy: policy, temperatures: temperatures)
         guard let celsius = selected else {
-            await restoreAutomatic(reason: .sensorFailure)
             return nil
         }
 
-        // Over-temperature protection: hand control back to the hardware.
+        // Over-temperature protection is the one automatic hand-back that remains: above
+        // this threshold the hardware must take over rather than follow a user curve.
         guard celsius < policy.emergencyCelsius else {
             await restoreAutomatic(reason: .temperatureEmergency)
             return nil
@@ -189,9 +193,10 @@ actor FanPolicyEngine {
         } catch {
             failureCount += 1
             lastError = error.localizedDescription
-            // Communication protection: after repeated failures stop fighting the BMC.
+            // Communication protection: after repeated failures stop writing, but leave
+            // the fans at their last commanded speed instead of reverting the mode.
             if failureCount >= maxFailures {
-                await restoreAutomatic(reason: .communicationFailure)
+                lastStopReason = .communicationFailure
             }
             return nil
         }
