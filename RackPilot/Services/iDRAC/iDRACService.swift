@@ -325,6 +325,16 @@ actor iDRACService {
 
     func bootOptions() async throws -> [RedfishResource] { try await redfish.members(iDRACPath.bootOptions) }
 
+    /// Sets the one-time boot target (`BootSourceOverrideTarget` / `...Enabled`).
+    func setBootOverride(target: String, enabled: String = "Once", mode: String? = nil) async throws {
+        var boot: [String: Any] = [
+            "BootSourceOverrideTarget": target,
+            "BootSourceOverrideEnabled": enabled,
+        ]
+        if let mode { boot["BootSourceOverrideMode"] = mode }
+        try await redfish.patch(iDRACPath.system, json: ["Boot": boot])
+    }
+
     // MARK: - Accounts & security
 
     func accounts() async throws -> [RedfishResource] { try await redfish.members(iDRACPath.accounts) }
@@ -346,6 +356,11 @@ actor iDRACService {
 
     func deleteAccount(path: String) async throws {
         try await redfish.delete(path)
+    }
+
+    /// Changes the password of an existing local account.
+    func changePassword(path: String, newPassword: String) async throws {
+        try await redfish.patch(path, json: ["Password": newPassword])
     }
 
     func sessions() async throws -> [RedfishResource] { try await redfish.members(iDRACPath.sessions) }
@@ -408,6 +423,25 @@ actor iDRACService {
         )
         _ = try response.validated()
         return response.header("Location")
+    }
+
+    /// Installs an already uploaded image, or rolls back to a previous version.
+    ///
+    /// `installUpon` uses the device's allowable values: `Now`, `NowAndReboot`, `NextReboot`.
+    func installFirmware(installUpon: String = "Now", imageURI: String? = nil) async throws -> String? {
+        let service = try await redfish.resource(iDRACPath.updateService)
+        guard let action = service.actions.values.first(where: { $0.name.contains("DellUpdateService.Install") }),
+              let target = action.target else {
+            throw RackPilotError.unsupported("DellUpdateService.Install")
+        }
+        let allowed = action.allowableValues(for: "InstallUpon")
+        if !allowed.isEmpty, !allowed.contains(installUpon) {
+            throw RackPilotError.unsupported("InstallUpon=\(installUpon)（允许值：\(allowed.joined(separator: ", "))）")
+        }
+        var payload: [String: Any] = ["InstallUpon": installUpon]
+        if let imageURI { payload["ImageURI"] = imageURI }
+        let response = try await redfish.post(target, json: payload)
+        return response.string(at: "JobID") ?? response.string(at: "@odata.id")
     }
 
     func tasks() async throws -> [RedfishResource] { try await redfish.members(iDRACPath.tasks) }
@@ -474,6 +508,16 @@ actor iDRACService {
             "ShutdownType": "Graceful",
         ])
         return response.string(at: "JobID")
+    }
+
+    /// Previews a configuration import without applying it.
+    func previewSystemConfigurationImport(shareParameters: [String: Any]) async throws -> JSONValue {
+        let manager = try await redfish.resource(iDRACPath.manager)
+        guard let action = manager.actions.values.first(where: { $0.name.contains("ImportSystemConfigurationPreview") }),
+              let target = action.target else {
+            throw RackPilotError.unsupported("ImportSystemConfigurationPreview")
+        }
+        return try await redfish.post(target, json: ["ShareParameters": shareParameters])
     }
 
     // MARK: - WS-Man backed features
