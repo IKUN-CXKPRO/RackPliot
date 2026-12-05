@@ -267,31 +267,26 @@ final class ConsoleLaunchController: NSObject {
         setPhase(.connecting)
         let script = """
         (function () {
-          if (!window.htmlViewer || typeof window.htmlViewer.connectRPViewer !== 'function') {
-            return 'no-viewer-api';
-          }
+          if (typeof launchKVM !== 'function') { return 'no-launchKVM'; }
           var holder = document.getElementById('canvasParentDiv');
           if (!holder) { return 'no-canvas-holder'; }
           var w = holder.clientWidth > 0 ? holder.clientWidth : window.innerWidth;
           var h = holder.clientHeight > 0 ? holder.clientHeight : (window.innerHeight - 60);
           if (!(w > 0 && h > 0)) { return 'zero-size'; }
+          // Size the container first: launchKVM reads canvasParentDiv's client size to
+          // configure the canvas, and it is 0x0 until the container is laid out.
           holder.style.width = w + 'px';
           holder.style.height = h + 'px';
 
-          // Drive the API directly instead of calling launchKVM():
-          // launchKVM flips its module-level bLaunchViewer flag, and any second call
-          // takes the "else" branch and tears the session down instead of connecting.
-          window.bLaunchViewer = false;
-          window.htmlViewer.setRPCredential(userArg, passArg);
-          window.htmlViewer.setRPServerConfiguration(hostArg, String(portArg));
-          window.htmlViewer.setRPEmbeddedViewerSize(w, h);
-          window.htmlViewer.setRPMaintainAspectRatio(true);
-          window.htmlViewer.setRPKeyboardInputSupport(true);
-          window.htmlViewer.setRPMouseInputSupport(true);
-          window.htmlViewer.setRPTouchInputSupport(true);
-          window.htmlViewer.setRPWebSocketTimeout(15);
-          window.htmlViewer.connectRPViewer();
-          return 'connected:' + w + 'x' + h;
+          // launchKVM() is used rather than calling the RPViewer setters directly: it is
+          // the only path that registers the ~20 registerRP*Callback handlers the
+          // viewer's state machine needs. Without them the socket opens and is dropped
+          // with code 1006 and the session never reports RUNNING.
+          //
+          // It must be called exactly once: the function flips its module-level
+          // bLaunchViewer flag and a second call tears the session down instead.
+          launchKVM(userArg, passArg, String(portArg), hostArg);
+          return 'started:' + w + 'x' + h;
         })();
         """
 
@@ -317,7 +312,7 @@ final class ConsoleLaunchController: NSObject {
                 viewer.callAsyncJavaScript(script, arguments: arguments, in: nil, in: .page) { result in
                     switch result {
                     case let .success(value):
-                        if let text = value as? String, text.hasPrefix("connected") {
+                        if let text = value as? String, text.hasPrefix("started") {
                             self.pollForFrames(in: viewer, remaining: 40)
                         } else {
                             self.setPhase(.failed("启动控制台失败：\(value as? String ?? "未知错误")"))
@@ -341,16 +336,24 @@ final class ConsoleLaunchController: NSObject {
             setPhase(.failed("控制台已连接，但未收到画面数据。请确认 iDRAC 的远程控制已启用。"))
             return
         }
+        // The page sets bLaunchViewer = true only once the session is RUNNING, which is
+        // the reliable "picture is live" signal. Canvas size alone is misleading: it is
+        // already the right size before any frame arrives.
         let script = """
         (function () {
           var c = document.getElementById('kvmCanvas');
-          return JSON.stringify({ w: c ? c.width : 0, h: c ? c.height : 0 });
+          return JSON.stringify({
+            running: (typeof bLaunchViewer !== 'undefined') ? !!bLaunchViewer : false,
+            w: c ? c.width : 0,
+            h: c ? c.height : 0,
+            sockets: (window.__rackpilotSocketStates || []).join(',')
+          });
         })();
         """
         viewer.evaluateJavaScript(script) { [weak self] result, _ in
             guard let self else { return }
             let text = (result as? String) ?? ""
-            if !text.contains("\"w\":300") && !text.contains("\"w\":0") && !text.isEmpty {
+            if text.contains("\"running\":true") {
                 self.setPhase(.streaming)
                 return
             }
@@ -384,12 +387,17 @@ extension ConsoleLaunchController: WKNavigationDelegate {
     }
 
     nonisolated func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if (error as NSError).code == NSURLErrorCancelled { return }
         MainActor.assumeIsolated {
             setPhase(.failed("页面加载失败：\(error.localizedDescription)"))
         }
     }
 
     nonisolated func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        // -999 is NSURLErrorCancelled and happens routinely here: opening the viewer
+        // popup interrupts the host page's own navigation. Reporting it as a failure
+        // hid the real state behind a bogus error message.
+        if (error as NSError).code == NSURLErrorCancelled { return }
         MainActor.assumeIsolated {
             setPhase(.failed("无法打开 iDRAC 页面：\(error.localizedDescription)"))
         }
