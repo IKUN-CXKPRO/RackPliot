@@ -5,9 +5,9 @@
 //
 //  Standalone Virtual Console window.
 //
-//  The window performs the iDRAC web login automatically, resolves the HTML5 viewer
-//  URL from the live session and then displays the viewer. On close it releases the
-//  web session so the device does not run out of session slots.
+//  The window performs the iDRAC web login, opens the HTML5 viewer as a popup (which
+//  the viewer requires for `window.opener`), starts it with `launchKVM`, and displays
+//  the popup's web view in place of its own.
 //
 
 import SwiftUI
@@ -25,44 +25,34 @@ struct ConsoleWindowHost: View {
             Divider()
             content
         }
-        .frame(minWidth: 960, minHeight: 680)
+        .frame(minWidth: 1024, minHeight: 720)
         .onDisappear { model.release() }
     }
 
     @ViewBuilder
     private var content: some View {
         if environment.isConnected, let profile = environment.selectedProfile {
-            switch model.phase {
-            case .idle, .launching:
-                VStack(spacing: 14) {
-                    ProgressView()
-                    Text(model.statusText)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .task(id: profile.id) {
-                    await model.launch(profile: profile, password: environment.sessionPassword ?? "")
-                }
+            ZStack {
+                // The host web view stays in the hierarchy: removing it would break the
+                // popup's opener relationship and stop the console.
+                ConsoleHostWebView(webView: model.hostWebView)
+                    .frame(width: 1, height: 1)
+                    .opacity(0.01)
 
-            case let .running(url):
-                ConsoleViewerWebView(url: url, zoom: zoom, configuration: model.viewerConfiguration)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            case let .failed(message):
-                EmptyStateView(
-                    title: "无法启动虚拟控制台",
-                    message: message,
-                    systemImage: "display.trianglebadge.exclamationmark"
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(alignment: .bottom) {
-                    Button("重试") {
-                        Task {
-                            await model.launch(profile: profile, password: environment.sessionPassword ?? "")
-                        }
+                if let viewer = model.viewerWebView {
+                    ConsoleViewerContainer(webView: viewer, zoom: zoom)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    VStack(spacing: 14) {
+                        ProgressView()
+                        Text(model.statusText)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
                     }
-                    .padding(.bottom, 24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .task(id: profile.id) {
+                        model.start(profile: profile, password: environment.sessionPassword ?? "")
+                    }
                 }
             }
         } else {
@@ -77,18 +67,16 @@ struct ConsoleWindowHost: View {
     private var toolbar: some View {
         HStack(spacing: 10) {
             Button {
-                model.relaunch(profile: environment.selectedProfile, password: environment.sessionPassword ?? "")
+                model.restart(profile: environment.selectedProfile, password: environment.sessionPassword ?? "")
             } label: {
                 Label("重新连接", systemImage: "arrow.clockwise")
             }
             .disabled(!environment.isConnected)
 
-            Button {
-                model.release()
-            } label: {
+            Button { model.release() } label: {
                 Label("断开", systemImage: "xmark.circle")
             }
-            .disabled(!model.isRunning)
+            .disabled(model.viewerWebView == nil)
 
             Divider().frame(height: 18)
 
@@ -98,14 +86,12 @@ struct ConsoleWindowHost: View {
 
             Divider().frame(height: 18)
 
-            Button { sendCtrlAltDelete() } label: {
+            Button { model.sendCtrlAltDelete() } label: {
                 Label("Ctrl+Alt+Delete", systemImage: "keyboard")
             }
-            .disabled(!model.isRunning)
+            .disabled(model.viewerWebView == nil)
 
-            Button {
-                toggleFullScreen()
-            } label: {
+            Button { toggleFullScreen() } label: {
                 Label(isFullScreen ? "退出全屏" : "全屏", systemImage: "arrow.up.left.and.arrow.down.right")
             }
 
@@ -119,14 +105,6 @@ struct ConsoleWindowHost: View {
         .padding(10)
     }
 
-    /// Sends Ctrl+Alt+Delete to the viewer.
-    ///
-    /// The HTML5 viewer exposes its keyboard handler on the page, so the key
-    /// combination is dispatched as synthetic keyboard events inside the viewer.
-    private func sendCtrlAltDelete() {
-        model.sendCtrlAltDelete()
-    }
-
     private func toggleFullScreen() {
         guard let window = NSApplication.shared.keyWindow else { return }
         window.toggleFullScreen(nil)
@@ -138,164 +116,121 @@ struct ConsoleWindowHost: View {
 
 @MainActor
 final class ConsoleWindowModel: ObservableObject {
-    enum Phase: Equatable {
-        case idle
-        case launching
-        case running(URL)
-        case failed(String)
-    }
-
-    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var viewerWebView: WKWebView?
     @Published private(set) var statusText = "准备中…"
 
     private var controller: ConsoleLaunchController?
-    private weak var viewerWebView: WKWebView?
+    private var hostWebViewStorage: WKWebView?
 
-    /// Data store carrying the login cookie; handed to the viewer web view.
-    var viewerConfiguration: WKWebViewConfiguration? { controller?.configuration }
-
-    var isRunning: Bool {
-        if case .running = phase { return true }
-        return false
+    /// Hidden host web view; must stay attached while the console is open.
+    var hostWebView: WKWebView {
+        if let hostWebViewStorage { return hostWebViewStorage }
+        let placeholder = WKWebView(frame: .zero)
+        hostWebViewStorage = placeholder
+        return placeholder
     }
 
-    func launch(profile: ConnectionProfile, password: String) async {
-        // Release any previous session first so a reconnect never doubles the slot usage.
+    func start(profile: ConnectionProfile, password: String) {
         release()
-        phase = .launching
-        statusText = "正在登录 iDRAC Web 并获取控制台参数…"
-
         let controller = ConsoleLaunchController(profile: profile, password: password)
         self.controller = controller
+        hostWebViewStorage = controller.hostWebView
 
-        switch await controller.launch() {
-        case let .ready(url):
-            phase = .running(url)
-            statusText = "控制台已连接（\(url.host ?? "")）"
-        case let .failed(message):
-            phase = .failed(message)
-            statusText = message
+        controller.onPhaseChange = { [weak self] phase in
+            guard let self else { return }
+            switch phase {
+            case .loggingIn: self.statusText = "正在登录 iDRAC Web…"
+            case .openingViewer: self.statusText = "正在打开控制台窗口…"
+            case .connecting: self.statusText = "正在连接视频会话…"
+            case .streaming: self.statusText = "控制台已连接"
+            case let .failed(message): self.statusText = message
+            }
         }
+        controller.onViewerCreated = { [weak self] viewer in
+            self?.viewerWebView = viewer
+            self?.statusText = "正在加载控制台…"
+        }
+        controller.launch()
     }
 
-    func relaunch(profile: ConnectionProfile?, password: String) {
+    func restart(profile: ConnectionProfile?, password: String) {
         guard let profile else { return }
-        Task { await launch(profile: profile, password: password) }
-    }
-
-    func attachViewer(_ webView: WKWebView) {
-        viewerWebView = webView
+        start(profile: profile, password: password)
     }
 
     func sendCtrlAltDelete() {
-        guard let webView = viewerWebView else { return }
+        guard let viewer = viewerWebView else { return }
         let script = """
         (function () {
-          const target = document.querySelector('canvas') || document.body || document;
-          const fire = (type, keyCode) => target.dispatchEvent(new KeyboardEvent(type, {
-            key: 'Delete', code: 'Delete', keyCode: keyCode, which: keyCode,
+          const target = document.querySelector('canvas') || document.body;
+          const fire = (type) => target.dispatchEvent(new KeyboardEvent(type, {
+            key: 'Delete', code: 'Delete', keyCode: 46, which: 46,
             ctrlKey: true, altKey: true, bubbles: true, cancelable: true
           }));
-          fire('keydown', 46);
-          fire('keyup', 46);
+          fire('keydown');
+          fire('keyup');
           return true;
         })();
         """
-        webView.evaluateJavaScript(script) { _, _ in }
+        viewer.evaluateJavaScript(script) { _, _ in }
     }
 
-    /// Releases the web session created for the console.
     func release() {
-        controller?.releaseSession()
+        controller?.release()
         controller = nil
+        hostWebViewStorage = nil
         viewerWebView = nil
-        if case .running = phase {
-            phase = .idle
-            statusText = "已断开"
-        }
+        statusText = "已断开"
     }
 }
 
-// MARK: - Viewer
+// MARK: - Web view containers
 
-/// Displays the resolved HTML5 viewer URL.
+/// Holds the host web view off-screen so the popup keeps its opener.
 ///
-/// `configuration` must be the one used for login: the session cookie lives in its
-/// data store, and a freshly created store would send the viewer to the login page.
-struct ConsoleViewerWebView: NSViewRepresentable {
-    let url: URL
-    let zoom: CGFloat
-    let configuration: WKWebViewConfiguration?
+/// The web view is attached in `updateNSView`, not `makeNSView`: the model replaces it
+/// once the launch controller exists, and only `updateNSView` sees that change.
+struct ConsoleHostWebView: NSViewRepresentable {
+    let webView: WKWebView
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
+    func makeNSView(context: Context) -> NSView {
+        NSView(frame: .zero)
     }
 
-    func makeNSView(context: Context) -> WKWebView {
-        let configuration = self.configuration ?? {
-            let fallback = WKWebViewConfiguration()
-            fallback.websiteDataStore = .nonPersistent()
-            return fallback
-        }()
-        let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.navigationDelegate = context.coordinator
-        webView.uiDelegate = context.coordinator
-        webView.allowsBackForwardNavigationGestures = false
-        webView.setValue(false, forKey: "drawsBackground")
-        webView.pageZoom = zoom
-        context.coordinator.onViewerReady = { [weak webView] in
-            guard let webView else { return }
-            NotificationCenter.default.post(name: .consoleViewerReady, object: webView)
+    func updateNSView(_ container: NSView, context: Context) {
+        guard webView.superview !== container else {
+            webView.frame = container.bounds
+            return
         }
-        return webView
-    }
-
-    func updateNSView(_ webView: WKWebView, context: Context) {
-        webView.pageZoom = zoom
-        if context.coordinator.loadedURL != url {
-            context.coordinator.loadedURL = url
-            webView.load(URLRequest(url: url))
-        }
-    }
-
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
-        var loadedURL: URL?
-        var onViewerReady: (() -> Void)?
-
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            onViewerReady?()
-        }
-
-        func webView(
-            _ webView: WKWebView,
-            didReceive challenge: URLAuthenticationChallenge,
-            completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-        ) {
-            guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-                  let trust = challenge.protectionSpace.serverTrust,
-                  let fingerprint = CertificateInspector.fingerprint(for: trust) else {
-                completionHandler(.performDefaultHandling, nil)
-                return
-            }
-            if CertificateTrustStore.shared.isTrusted(fingerprint, for: challenge.protectionSpace.host) {
-                completionHandler(.useCredential, URLCredential(trust: trust))
-            } else {
-                completionHandler(.cancelAuthenticationChallenge, nil)
-            }
-        }
-
-        func webView(
-            _ webView: WKWebView,
-            createWebViewWith configuration: WKWebViewConfiguration,
-            for navigationAction: WKNavigationAction,
-            windowFeatures: WKWindowFeatures
-        ) -> WKWebView? {
-            webView.load(navigationAction.request)
-            return nil
-        }
+        container.subviews.forEach { $0.removeFromSuperview() }
+        webView.frame = container.bounds
+        webView.autoresizingMask = [.width, .height]
+        container.addSubview(webView)
     }
 }
 
-extension Notification.Name {
-    static let consoleViewerReady = Notification.Name("RackPilotConsoleViewerReady")
+/// Displays the viewer popup's web view.
+struct ConsoleViewerContainer: NSViewRepresentable {
+    let webView: WKWebView
+    let zoom: CGFloat
+
+    func makeNSView(context: Context) -> NSView {
+        let container = NSView(frame: .zero)
+        container.autoresizesSubviews = true
+        webView.autoresizingMask = [.width, .height]
+        webView.frame = container.bounds
+        container.addSubview(webView)
+        webView.pageZoom = zoom
+        return container
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        webView.pageZoom = zoom
+        if webView.superview !== nsView {
+            webView.autoresizingMask = [.width, .height]
+            webView.frame = nsView.bounds
+            nsView.addSubview(webView)
+        }
+        webView.frame = nsView.bounds
+    }
 }

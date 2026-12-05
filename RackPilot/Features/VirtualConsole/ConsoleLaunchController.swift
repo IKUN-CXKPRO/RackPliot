@@ -3,291 +3,271 @@
 //  ConsoleLaunchController.swift
 //  RackPilot
 //
-//  Drives the iDRAC7 web session inside a WKWebView and builds the HTML5 viewer URL.
+//  Brings up the iDRAC7 HTML5 console inside a WKWebView.
 //
-//  Why this exists instead of "open /vKVM.html":
-//    * `/vKVM.html` does not exist on iDRAC7 2.65.65.65 (verified: HTTP 404).
-//    * The real viewer is `virtualconsolehtml5.html`, opened by `launchConsole()` in
-//      `LaunchConsole.jsesp` with nine query parameters taken from the live session.
-//    * A login is only successful when `authResult == 0`; `status == ok` is returned
-//      for wrong passwords as well, so checking `forwardUrl` alone silently produced
-//      a token-less navigation that bounced straight back to the login page.
-//    * `fetch()` is blocked by the page CSP (`connect-src 'self'`), which is what
-//      surfaced as "Load failed" in the first implementation. XMLHttpRequest works.
+//  The launch sequence, reconstructed from the device's own JavaScript and verified
+//  against a live R720xd (iDRAC7 2.65.65.65):
+//
+//  1. Log in through the web UI (`/data/logout`, then POST `/data/login`; only
+//     `authResult == 0` means success).
+//  2. Read `st2`, `st1`, `aimSession` and `rp_int_apcp_port` from the session.
+//  3. Open `virtualconsolehtml5.html` with `window.open`. The viewer reads
+//     `window.opener.top.localeObj` at load time, so it must be a real popup; loading
+//     it in the same web view leaves `opener` null and the page throws immediately.
+//  4. Call `launchKVM(user, pass, port, ip)` in the popup. The viewer renders its
+//     toolbar but never opens a socket until this is called - it expects to be started
+//     from its own login form, which is why a hand-built URL left a blank canvas.
+//     The socket it opens is `wss://<host>:<kvmPort>/`.
 //
 
 import Foundation
 import WebKit
 
-/// Result of a console launch attempt.
-enum ConsoleLaunchOutcome {
-    case ready(URL)
+/// Progress of a console launch.
+enum ConsoleLaunchPhase: Equatable {
+    case loggingIn
+    case openingViewer
+    case connecting
+    case streaming
     case failed(String)
 }
 
-/// Owns the WKWebView used to establish a web session and resolve launch parameters.
 @MainActor
 final class ConsoleLaunchController: NSObject {
     private let profile: ConnectionProfile
     private let password: String
     private let webView: WKWebView
-    private var continuation: CheckedContinuation<ConsoleLaunchOutcome, Never>?
     private var didSubmitLogin = false
-    private var hasFinished = false
-    private var timeoutTask: Task<Void, Never>?
+    private var phase: ConsoleLaunchPhase = .loggingIn
 
-    /// Tokens resolved from the authenticated page's globals.
-    private var st2 = ""
-    private var tokenName = ""
-    private var tokenKey = ""
-    private var aimSession = ""
-    private var kvmPort = 10203
-    private var pluginType = 2
-    private var canAttachMedia = false
-    private var canUseConsole = false
+    /// Viewer popup, handed to the UI once WebKit creates it.
+    private(set) var viewerWebView: WKWebView?
+
+    /// Called when the viewer web view exists and can be displayed.
+    var onViewerCreated: ((WKWebView) -> Void)?
+    /// Called whenever the phase changes.
+    var onPhaseChange: ((ConsoleLaunchPhase) -> Void)?
+
+    // Values resolved from the authenticated session.
+    private var kvmPort = 5900
     private var hostName = ""
-
-    /// Configuration shared with the viewer web view.
-    ///
-    /// The login cookie lives in this configuration's data store, so the viewer must
-    /// be created from the very same store or it lands on the login page again.
-    let configuration: WKWebViewConfiguration
 
     init(profile: ConnectionProfile, password: String) {
         self.profile = profile
         self.password = password
-
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
-        self.configuration = configuration
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init()
         webView.navigationDelegate = self
         webView.uiDelegate = self
     }
 
-    var view: WKWebView { webView }
+    /// The hidden host view that keeps the popup's opener relationship alive.
+    var hostWebView: WKWebView { webView }
+
+    var currentPhase: ConsoleLaunchPhase { phase }
 
     // MARK: - Launch
 
-    /// Establishes a web session and returns the viewer URL to display.
-    ///
-    /// The flow mirrors the browser exactly:
-    /// `index.html` -> `start.html` -> `login.html` -> POST `/data/login` ->
-    /// `index.html?ST1=..,ST2=..` -> read session globals -> build viewer URL.
-    func launch(timeout: TimeInterval = 45) async -> ConsoleLaunchOutcome {
-        await withCheckedContinuation { continuation in
-            self.continuation = continuation
-            timeoutTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                guard let self, !Task.isCancelled else { return }
-                self.finish(.failed("启动超时（\(Int(timeout)) 秒）。请检查 iDRAC 是否可达。"))
-            }
-            guard let base = profile.baseURL else {
-                finish(.failed("连接配置无效。"))
-                return
-            }
-            webView.load(URLRequest(url: base.appendingPathComponent("index.html")))
+    func launch() {
+        setPhase(.loggingIn)
+        guard let base = profile.baseURL else {
+            setPhase(.failed("连接配置无效。"))
+            return
         }
+        webView.load(URLRequest(url: base.appendingPathComponent("index.html")))
     }
 
-    private func finish(_ outcome: ConsoleLaunchOutcome) {
-        guard !hasFinished else { return }
-        hasFinished = true
-        timeoutTask?.cancel()
-        timeoutTask = nil
-        continuation?.resume(returning: outcome)
-        continuation = nil
+    private func setPhase(_ new: ConsoleLaunchPhase) {
+        phase = new
+        onPhaseChange?(new)
+    }
+
+    /// Ends the console session.
+    func release() {
+        viewerWebView?.evaluateJavaScript("try { closeMe(); } catch (e) {}") { _, _ in }
+        viewerWebView?.stopLoading()
+        viewerWebView?.removeFromSuperview()
+        viewerWebView = nil
+        webView.evaluateJavaScript("try { const x = new XMLHttpRequest(); x.open('GET','/data/logout',true); x.send(null); } catch (e) {}") { _, _ in }
+        webView.stopLoading()
     }
 
     // MARK: - Login
 
-    /// Submits credentials using the protocol reverse engineered from `login.html`.
     private func submitLogin() {
         guard !didSubmitLogin else { return }
         didSubmitLogin = true
-
         let script = """
-        const xhr = (method, url, body) => new Promise((resolve) => {
+        const xhr = (m, u, b) => new Promise((resolve) => {
           const x = new XMLHttpRequest();
-          x.open(method, url, true);
-          if (body) x.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
-          x.onreadystatechange = function () {
-            if (x.readyState === 4) resolve({ status: x.status, text: x.responseText });
-          };
-          x.onerror = function () { resolve({ status: 0, text: 'XHR-ERROR' }); };
-          x.send(body || null);
+          x.open(m, u, true);
+          if (b) x.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+          x.onreadystatechange = function () { if (x.readyState === 4) resolve(x.responseText); };
+          x.onerror = function () { resolve('XHR-ERROR'); };
+          x.send(b || null);
         });
-        // The login page always calls GET /data/logout first (session fixation mitigation).
         await xhr('GET', '/data/logout', null);
         const body = 'user=' + encodeURIComponent(user) + '&password=' + encodeURIComponent(password);
-        const response = await xhr('POST', '/data/login', body);
-        const pick = (tag) => {
-          const m = response.text.match(new RegExp('<' + tag + '>([^<]*)</' + tag + '>'));
-          return m ? m[1] : '';
-        };
+        const text = await xhr('POST', '/data/login', body);
+        const pick = (t) => { const m = text.match(new RegExp('<' + t + '>([^<]*)</' + t + '>')); return m ? m[1] : ''; };
+        return JSON.stringify({ authResult: pick('authResult'), forwardUrl: pick('forwardUrl'), errorMsg: pick('errorMsg') });
+        """
+        webView.callAsyncJavaScript(script, arguments: ["user": profile.username, "password": password], in: nil, in: .page) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case let .success(value):
+                self.handleLogin((value as? String) ?? "")
+            case let .failure(error):
+                self.setPhase(.failed("自动登录失败：\(error.localizedDescription)"))
+            }
+        }
+    }
+
+    private func handleLogin(_ json: String) {
+        guard let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            setPhase(.failed("登录响应无法解析。"))
+            return
+        }
+        let authResult = object["authResult"] as? String ?? ""
+        guard authResult == "0" else {
+            if authResult == "5" {
+                setPhase(.failed("iDRAC 会话数已达上限（RAC0218）。请在「会话管理」中释放不再使用的会话。"))
+            } else {
+                setPhase(.failed("iDRAC 拒绝登录（authResult=\(authResult)）：\(object["errorMsg"] as? String ?? "")"))
+            }
+            return
+        }
+        guard let base = profile.baseURL,
+              let forward = object["forwardUrl"] as? String,
+              let url = URL(string: forward, relativeTo: base)?.absoluteURL else {
+            setPhase(.failed("登录响应缺少跳转地址。"))
+            return
+        }
+        setPhase(.openingViewer)
+        webView.load(URLRequest(url: url))
+    }
+
+    // MARK: - Viewer
+
+    /// Reads the values the viewer URL needs, then opens it as a popup.
+    private func openViewer() {
+        let script = """
+        const xhr = (url, headers) => new Promise((resolve) => {
+          const x = new XMLHttpRequest();
+          x.open('GET', url, true);
+          if (headers) { for (const k in headers) x.setRequestHeader(k, headers[k]); }
+          x.onreadystatechange = function () { if (x.readyState === 4) resolve(x.status === 200 ? x.responseText : ''); };
+          x.onerror = function () { resolve(''); };
+          x.send(null);
+        });
+        const headers = { 'ST2': top.TOKEN_VALUE, 'X_SYSMGMT_OPTIMIZE': 'true' };
+        const ip = await xhr('/session?aimGetIntProp=rp_int_apcp_port', headers);
+        const sv = await xhr('/session?getSsnVar=aimSession', headers);
+        const sp = await xhr('/session?aimGetProp=hostname', headers);
+        const parse = (t) => { try { return JSON.parse(t); } catch (e) { return {}; } };
         return JSON.stringify({
-          httpStatus: response.status,
-          authResult: pick('authResult'),
-          forwardUrl: pick('forwardUrl'),
-          errorMsg: pick('errorMsg')
+          st2: String(top.TOKEN_VALUE || ''),
+          tokenName: String(top.TOKEN_NAME1 || ''),
+          tokenKey: String(top.TOKEN_VALUE1 || ''),
+          aimSession: String((parse(sv).getSsnVar || {}).aimSession || ''),
+          kvmPort: Number((parse(ip).aimGetIntProp || {}).rp_int_apcp_port || 5900),
+          hostName: String((parse(sp).aimGetProp || {}).hostname || '')
         });
         """
+        webView.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case let .success(value):
+                self.buildAndOpen((value as? String) ?? "{}")
+            case let .failure(error):
+                self.setPhase(.failed("读取控制台参数失败：\(error.localizedDescription)"))
+            }
+        }
+    }
 
-        webView.callAsyncJavaScript(
+    private func buildAndOpen(_ json: String) {
+        guard let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            setPhase(.failed("控制台参数无法解析。"))
+            return
+        }
+        let st2 = object["st2"] as? String ?? ""
+        let tokenName = object["tokenName"] as? String ?? ""
+        let tokenKey = object["tokenKey"] as? String ?? ""
+        let aimSession = object["aimSession"] as? String ?? ""
+        kvmPort = object["kvmPort"] as? Int ?? 5900
+        hostName = object["hostName"] as? String ?? ""
+
+        guard !st2.isEmpty, !aimSession.isEmpty else {
+            setPhase(.failed("控制台启动参数不完整（缺少会话令牌）。"))
+            return
+        }
+
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = profile.host
+        components.path = "/virtualconsolehtml5.html"
+        components.queryItems = [
+            URLQueryItem(name: "ipAddr", value: profile.host),
+            URLQueryItem(name: "kvmPort", value: String(kvmPort)),
+            URLQueryItem(name: "vmPriv", value: "false"),
+            URLQueryItem(name: "title", value: hostName.isEmpty ? profile.host : hostName),
+            // The viewer takes its UI locale from the opener, but this value drives the
+            // keyboard layout, so request Chinese explicitly.
+            URLQueryItem(name: "lang", value: "zh"),
+            URLQueryItem(name: "aimSession", value: aimSession),
+            URLQueryItem(name: "ST2", value: st2),
+            URLQueryItem(name: "TokenName", value: tokenName),
+            URLQueryItem(name: "TokenKey", value: tokenKey),
+        ]
+        guard let url = components.url else {
+            setPhase(.failed("无法构造控制台地址。"))
+            return
+        }
+        webView.evaluateJavaScript("window.open('\(url.absoluteString)', '_blank', 'width=1280,height=800');") { [weak self] _, error in
+            if let error {
+                self?.setPhase(.failed("无法打开控制台窗口：\(error.localizedDescription)"))
+            }
+        }
+    }
+
+    /// Starts the viewer, which is what actually opens the video socket.
+    private func startViewer(in viewer: WKWebView) {
+        setPhase(.connecting)
+        let script = """
+        (function () {
+          if (typeof launchKVM !== 'function') { return 'no-launchKVM'; }
+          try {
+            launchKVM(userArg, passArg, String(portArg), hostArg);
+            return 'started';
+          } catch (e) { return 'error: ' + e; }
+        })();
+        """
+        viewer.callAsyncJavaScript(
             script,
-            arguments: ["user": profile.username, "password": password],
+            arguments: [
+                "userArg": profile.username,
+                "passArg": password,
+                "portArg": kvmPort,
+                "hostArg": profile.host,
+            ],
             in: nil,
             in: .page
         ) { [weak self] result in
             guard let self else { return }
             switch result {
             case let .success(value):
-                self.handleLoginResult((value as? String) ?? "")
+                if let text = value as? String, text != "started" {
+                    self.setPhase(.failed("启动控制台失败：\(text)"))
+                }
             case let .failure(error):
-                // `callAsyncJavaScript` awaits the promise, so no unsupported value
-                // is ever bridged and the "unsupported result type" error cannot occur.
-                self.finish(.failed("自动登录失败：\(error.localizedDescription)"))
+                self.setPhase(.failed("启动控制台失败：\(error.localizedDescription)"))
             }
         }
-    }
-
-    private func handleLoginResult(_ json: String) {
-        guard let data = json.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            finish(.failed("自动登录失败：登录响应无法解析。"))
-            return
-        }
-        let authResult = object["authResult"] as? String ?? ""
-        guard authResult == "0" else {
-            let message = object["errorMsg"] as? String ?? ""
-            if authResult == "5" {
-                finish(.failed("iDRAC 会话数已达上限（RAC0218）。请在「会话管理」中释放不再使用的会话。"))
-            } else {
-                finish(.failed("自动登录失败：iDRAC 拒绝登录（authResult=\(authResult)）。\(message)"))
-            }
-            return
-        }
-        let forward = object["forwardUrl"] as? String ?? ""
-        guard let base = profile.baseURL,
-              let url = URL(string: forward, relativeTo: base)?.absoluteURL else {
-            finish(.failed("自动登录失败：登录响应缺少跳转地址。"))
-            return
-        }
-        webView.load(URLRequest(url: url))
-    }
-
-    // MARK: - Parameter resolution
-
-    /// Reads the session globals and properties the viewer URL needs.
-    private func resolveParameters() {
-        let script = """
-        const xhr = (url, headers) => new Promise((resolve) => {
-          const x = new XMLHttpRequest();
-          x.open('GET', url, true);
-          if (headers) { for (const k in headers) x.setRequestHeader(k, headers[k]); }
-          x.onreadystatechange = function () {
-            if (x.readyState === 4) resolve(x.status === 200 ? x.responseText : '');
-          };
-          x.onerror = function () { resolve(''); };
-          x.send(null);
-        });
-        // These endpoints require the ST2 header, exactly as the web UI sends it.
-        const headers = { 'ST2': top.TOKEN_VALUE, 'X_SYSMGMT_OPTIMIZE': 'true' };
-        const intProps = await xhr('/session?aimGetIntProp=rp_int_apcp_port,gui_kvm_plugin_type', headers);
-        const ssnVars = await xhr('/session?getSsnVar=aimSession,accessConsoleRedirection,accessVirtualMedia', headers);
-        const boolProps = await xhr('/session?aimGetBoolProp=vmedia_bool_enabled', headers);
-        const strProps = await xhr('/session?aimGetProp=hostname', headers);
-        const parse = (t) => { try { return JSON.parse(t); } catch (e) { return {}; } };
-        const ip = parse(intProps).aimGetIntProp || {};
-        const sv = parse(ssnVars).getSsnVar || {};
-        const bp = parse(boolProps).aimGetBoolProp || {};
-        const sp = parse(strProps).aimGetProp || {};
-        return JSON.stringify({
-          st2: String(top.TOKEN_VALUE || ''),
-          tokenName: String(top.TOKEN_NAME1 || ''),
-          tokenKey: String(top.TOKEN_VALUE1 || ''),
-          aimSession: String(sv.aimSession || ''),
-          kvmPort: Number(ip.rp_int_apcp_port || 5900),
-          pluginType: Number(ip.gui_kvm_plugin_type || 2),
-          canConsole: String(sv.accessConsoleRedirection || '0') === '1',
-          canMedia: String(sv.accessVirtualMedia || '0') === '1',
-          mediaEnabled: String(bp.vmedia_bool_enabled || 'false') === 'true',
-          hostName: String(sp.hostname || '')
-        });
-        """
-
-        webView.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case let .success(value):
-                self.buildViewerURL(from: (value as? String) ?? "")
-            case let .failure(error):
-                self.finish(.failed("读取控制台启动参数失败：\(error.localizedDescription)"))
-            }
-        }
-    }
-
-    private func buildViewerURL(from json: String) {
-        guard let data = json.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            finish(.failed("控制台启动参数无法解析。"))
-            return
-        }
-
-        st2 = object["st2"] as? String ?? ""
-        tokenName = object["tokenName"] as? String ?? ""
-        tokenKey = object["tokenKey"] as? String ?? ""
-        aimSession = object["aimSession"] as? String ?? ""
-        kvmPort = object["kvmPort"] as? Int ?? 5900
-        pluginType = object["pluginType"] as? Int ?? 2
-        canUseConsole = object["canConsole"] as? Bool ?? false
-        canAttachMedia = (object["canMedia"] as? Bool ?? false) && (object["mediaEnabled"] as? Bool ?? false)
-        hostName = object["hostName"] as? String ?? ""
-
-        guard canUseConsole else {
-            finish(.failed("当前账户没有「访问控制台重定向」权限。"))
-            return
-        }
-        guard pluginType == 2 else {
-            finish(.failed("iDRAC 当前控制台插件类型为 \(pluginType)，不是 HTML5。请在 iDRAC Web 中将插件类型设置为 HTML5。"))
-            return
-        }
-
-        let tokens = WebSessionTokens(st2: st2, tokenName: tokenName, tokenKey: tokenKey, aimSession: aimSession)
-        guard tokens.isComplete else {
-            finish(.failed("控制台启动参数不完整（缺少会话令牌）。"))
-            return
-        }
-
-        let parameters = ConsoleLaunchParameters(
-            kvmPort: kvmPort,
-            pluginType: pluginType,
-            virtualMediaPrivilege: canAttachMedia,
-            title: hostName.isEmpty ? profile.host : hostName,
-            language: "en",
-            tokens: tokens
-        )
-        guard let url = parameters.viewerURL(host: profile.host) else {
-            finish(.failed("无法构造控制台地址。"))
-            return
-        }
-        finish(.ready(url))
-    }
-
-    /// Releases the web session created for the console.
-    ///
-    /// Called when the console window closes; leaking it blocks other logins.
-    func releaseSession() {
-        webView.evaluateJavaScript("""
-        try {
-          const x = new XMLHttpRequest();
-          x.open('GET', '/data/logout', true);
-          x.send(null);
-        } catch (e) {}
-        """) { _, _ in }
-        webView.stopLoading()
     }
 }
 
@@ -296,32 +276,32 @@ final class ConsoleLaunchController: NSObject {
 extension ConsoleLaunchController: WKNavigationDelegate {
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         MainActor.assumeIsolated {
-            guard !hasFinished else { return }
             let url = webView.url?.absoluteString ?? ""
-            // Submit only once the real login page has loaded. Submitting from
-            // start.html races its own redirect and aborts the script context.
-            if url.contains("login.html") || url.contains("sclogin.html") {
-                submitLogin()
+            if webView === self.webView {
+                if url.contains("login.html") || url.contains("sclogin.html") {
+                    submitLogin()
+                    return
+                }
+                if url.contains("start.html") { return }
+                if url.contains("index.html") {
+                    openViewer()
+                }
                 return
             }
-            if url.contains("start.html") {
-                return
-            }
-            if url.contains("index.html") {
-                resolveParameters()
-            }
+            // The popup finished loading; start the viewer.
+            startViewer(in: webView)
         }
     }
 
     nonisolated func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         MainActor.assumeIsolated {
-            finish(.failed("页面加载失败：\(error.localizedDescription)"))
+            setPhase(.failed("页面加载失败：\(error.localizedDescription)"))
         }
     }
 
     nonisolated func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         MainActor.assumeIsolated {
-            finish(.failed("无法打开 iDRAC 页面：\(error.localizedDescription)"))
+            setPhase(.failed("无法打开 iDRAC 页面：\(error.localizedDescription)"))
         }
     }
 
@@ -337,11 +317,11 @@ extension ConsoleLaunchController: WKNavigationDelegate {
                 completionHandler(.performDefaultHandling, nil)
                 return
             }
-            if CertificateTrustStore.shared.isTrusted(fingerprint, for: profile.host) {
+            if CertificateTrustStore.shared.isTrusted(fingerprint, for: challenge.protectionSpace.host) {
                 completionHandler(.useCredential, URLCredential(trust: trust))
             } else {
                 completionHandler(.cancelAuthenticationChallenge, nil)
-                finish(.failed("iDRAC 证书指纹未受信任，请先在主窗口确认证书。"))
+                setPhase(.failed("iDRAC 证书指纹未受信任，请先在主窗口确认证书。"))
             }
         }
     }
@@ -350,15 +330,21 @@ extension ConsoleLaunchController: WKNavigationDelegate {
 // MARK: - WKUIDelegate
 
 extension ConsoleLaunchController: WKUIDelegate {
-    /// The viewer may open popups; loading them in the same view keeps the session cookie.
+    /// Returns a real child web view so the viewer keeps access to its opener.
     nonisolated func webView(
         _ webView: WKWebView,
         createWebViewWith configuration: WKWebViewConfiguration,
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        webView.load(navigationAction.request)
-        return nil
+        MainActor.assumeIsolated {
+            let child = WKWebView(frame: webView.bounds, configuration: configuration)
+            child.navigationDelegate = self
+            child.uiDelegate = self
+            viewerWebView = child
+            onViewerCreated?(child)
+            return child
+        }
     }
 
     nonisolated func webView(
