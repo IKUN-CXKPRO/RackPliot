@@ -258,18 +258,34 @@ final class ConsoleLaunchController: NSObject {
         setPhase(.connecting)
         let script = """
         (function () {
-          if (typeof launchKVM !== 'function') { return 'no-launchKVM'; }
-          var holder = document.getElementById('canvasParentDiv');
-          if (holder && window.innerWidth > 0 && window.innerHeight > 0) {
-            holder.style.width = (window.innerWidth - 8) + 'px';
-            holder.style.height = (window.innerHeight - 60) + 'px';
+          if (!window.htmlViewer || typeof window.htmlViewer.connectRPViewer !== 'function') {
+            return 'no-viewer-api';
           }
-          try {
-            launchKVM(userArg, passArg, String(portArg), hostArg);
-            return 'started';
-          } catch (e) { return 'error: ' + e; }
+          var holder = document.getElementById('canvasParentDiv');
+          if (!holder) { return 'no-canvas-holder'; }
+          var w = holder.clientWidth > 0 ? holder.clientWidth : window.innerWidth;
+          var h = holder.clientHeight > 0 ? holder.clientHeight : (window.innerHeight - 60);
+          if (!(w > 0 && h > 0)) { return 'zero-size'; }
+          holder.style.width = w + 'px';
+          holder.style.height = h + 'px';
+
+          // Drive the API directly instead of calling launchKVM():
+          // launchKVM flips its module-level bLaunchViewer flag, and any second call
+          // takes the "else" branch and tears the session down instead of connecting.
+          window.bLaunchViewer = false;
+          window.htmlViewer.setRPCredential(userArg, passArg);
+          window.htmlViewer.setRPServerConfiguration(hostArg, String(portArg));
+          window.htmlViewer.setRPEmbeddedViewerSize(w, h);
+          window.htmlViewer.setRPMaintainAspectRatio(true);
+          window.htmlViewer.setRPKeyboardInputSupport(true);
+          window.htmlViewer.setRPMouseInputSupport(true);
+          window.htmlViewer.setRPTouchInputSupport(true);
+          window.htmlViewer.setRPWebSocketTimeout(15);
+          window.htmlViewer.connectRPViewer();
+          return 'connected:' + w + 'x' + h;
         })();
         """
+
         let arguments: [String: Any] = [
             "userArg": profile.username,
             "passArg": password,
@@ -292,10 +308,10 @@ final class ConsoleLaunchController: NSObject {
                 viewer.callAsyncJavaScript(script, arguments: arguments, in: nil, in: .page) { result in
                     switch result {
                     case let .success(value):
-                        if let text = value as? String, text != "started" {
-                            self.setPhase(.failed("启动控制台失败：\(text)"))
+                        if let text = value as? String, text.hasPrefix("connected") {
+                            self.pollForFrames(in: viewer, remaining: 40)
                         } else {
-                            self.pollForFrames(in: viewer, remaining: 25)
+                            self.setPhase(.failed("启动控制台失败：\(value as? String ?? "未知错误")"))
                         }
                     case let .failure(error):
                         self.setPhase(.failed("启动控制台失败：\(error.localizedDescription)"))
