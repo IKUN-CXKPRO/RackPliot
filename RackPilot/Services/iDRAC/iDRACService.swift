@@ -76,6 +76,24 @@ enum iDRACProtocol: String, Sendable {
     case web = "Web"
 }
 
+/// Identify LED states this firmware accepts.
+///
+/// Verified on iDRAC7 2.65.65.65: only `Off` and `Blinking` are accepted; `On` and
+/// `Lit` return HTTP 400 with "PropertyValueNotInList".
+enum IndicatorLEDState: String, CaseIterable, Sendable {
+    case off = "Off"
+    case blinking = "Blinking"
+
+    var isActive: Bool { self == .blinking }
+
+    var title: String {
+        switch self {
+        case .off: return "关闭"
+        case .blinking: return "闪烁"
+        }
+    }
+}
+
 actor iDRACService {
     let profile: ConnectionProfile
     private let password: String
@@ -431,8 +449,13 @@ actor iDRACService {
         try await redfish.invoke(target, json: ["ResetType": resetType])
     }
 
-    func setIndicatorLED(_ value: String) async throws {
-        try await redfish.patch(iDRACPath.system, json: ["IndicatorLED": value])
+    /// Sets the chassis identify LED.
+    ///
+    /// iDRAC7 2.65.65.65 accepts only `Off` and `Blinking`; both `On` and `Lit` are
+    /// rejected with "not in the list of acceptable values", which is why the first
+    /// implementation's identify button never worked.
+    func setIndicatorLED(_ value: IndicatorLEDState) async throws {
+        try await redfish.patch(iDRACPath.system, json: ["IndicatorLED": value.rawValue])
     }
 
     func resetManager() async throws {

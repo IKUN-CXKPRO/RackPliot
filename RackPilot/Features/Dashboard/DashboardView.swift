@@ -39,7 +39,9 @@ final class DashboardViewModel: FeatureViewModel {
             self.power = try? await powerTask
             self.thermal = try? await thermalTask
             self.powerState = system.json.string(at: "PowerState") ?? "-"
-            self.indicatorLED = system.json.string(at: "IndicatorLED") ?? "Off"
+            // Only Off/Blinking are valid here; treat anything else as off.
+            let raw = system.json.string(at: "IndicatorLED") ?? "Off"
+            self.indicatorLED = IndicatorLEDState(rawValue: raw)?.rawValue ?? "Off"
             self.healthRollup = HealthState.rollup([system.healthRollup, chassis.healthRollup, manager.health])
 
             let controllers = (try? await service.storageControllers()) ?? []
@@ -61,13 +63,20 @@ final class DashboardViewModel: FeatureViewModel {
         }
     }
 
-    func setIndicatorLED(_ value: String, service: iDRACService) async {
+    /// Toggles the identify LED.
+    ///
+    /// Only `Off` and `Blinking` exist on this firmware, and the state is always
+    /// re-read afterwards so the button reflects the device rather than a guess.
+    func toggleIndicatorLED(service: iDRACService) async {
+        let target: IndicatorLEDState = indicatorLED == IndicatorLEDState.blinking.rawValue ? .off : .blinking
         let ok = await performAction {
-            try await service.setIndicatorLED(value)
+            try await service.setIndicatorLED(target)
+            // Re-read so the button reflects the device, not the request.
             let refreshed = try await service.system()
-            self.indicatorLED = refreshed.json.string(at: "IndicatorLED") ?? value
+            let raw = refreshed.json.string(at: "IndicatorLED") ?? target.rawValue
+            self.indicatorLED = IndicatorLEDState(rawValue: raw)?.rawValue ?? target.rawValue
         }
-        actionMessage = ok ? "标识 LED 已设置为 \(value)。" : nil
+        actionMessage = ok ? "标识 LED 已设置为\(target.title)。" : nil
     }
 
     func reset(_ type: String, service: iDRACService) async {
@@ -217,12 +226,10 @@ struct DashboardView: View {
                 Button("热重启", role: .destructive) { pendingReset = "ForceRestart" }
                     .disabled(model.powerState != "On")
                 Divider().frame(height: 20)
-                Button(model.indicatorLED == "On" ? "关闭标识 LED" : "点亮标识 LED") {
+                Button(model.indicatorLED == "Blinking" ? "关闭标识 LED" : "点亮标识 LED") {
                     Task {
-                        await model.setIndicatorLED(
-                            model.indicatorLED == "On" ? "Off" : "On",
-                            service: environment.service!
-                        )
+                        await model.toggleIndicatorLED(service: environment.service!)
+                        await reload()
                     }
                 }
             }
