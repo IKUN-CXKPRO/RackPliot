@@ -14,5 +14,13 @@
 	<true/>
 	<key>com.apple.security.files.downloads.read-only</key>
 	<true/>
+	<!-- ipmitool lives outside the sandbox container. Read and execute access is
+	     required to run it; users are never asked to install Homebrew manually, and a
+	     bundled copy takes priority when present. -->
+	<key>com.apple.security.temporary-exception.files.absolute-path.read-only</key>
+	<array>
+		<string>/opt/homebrew/</string>
+		<string>/usr/local/</string>
+	</array>
 </dict>
 </plist>

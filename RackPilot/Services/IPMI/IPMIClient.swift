@@ -92,16 +92,31 @@ enum IPMIError: LocalizedError {
 
 /// Talks to the iDRAC BMC over IPMI 2.0.
 actor IPMIClient {
-    /// Search paths for the ipmitool binary.
+    /// Where a user-chosen ipmitool path is remembered.
+    static let customPathDefaultsKey = "RackPilot.ipmitoolPath"
+
+    /// Candidate locations, most specific first.
     ///
-    /// Covers Homebrew on Apple Silicon and Intel, plus a bundled copy inside the app
-    /// bundle so users do not have to install Homebrew.
-    private static let searchPaths = [
-        "/opt/homebrew/bin/ipmitool",
-        "/usr/local/bin/ipmitool",
-        "/opt/homebrew/sbin/ipmitool",
-        "/usr/local/sbin/ipmitool",
-    ]
+    /// Only the bundled copy lives inside the sandbox container; the Homebrew paths
+    /// need the absolute-path entitlement in RackPilot.entitlements, and `which` is the
+    /// last resort because it also covers a custom PATH.
+    private static var candidatePaths: [String] {
+        var paths: [String] = []
+        if let bundled = Bundle.main.url(forAuxiliaryExecutable: "ipmitool")?.path {
+            paths.append(bundled)
+        }
+        if let custom = UserDefaults.standard.string(forKey: customPathDefaultsKey), !custom.isEmpty {
+            paths.append(custom)
+        }
+        paths.append(contentsOf: [
+            "/opt/homebrew/bin/ipmitool",
+            "/opt/homebrew/sbin/ipmitool",
+            "/usr/local/bin/ipmitool",
+            "/usr/local/sbin/ipmitool",
+            "/usr/bin/ipmitool",
+        ])
+        return paths
+    }
 
     private let host: String
     private let username: String
@@ -116,11 +131,56 @@ actor IPMIClient {
     }
 
     static func resolveToolPath() -> String? {
-        if let bundled = Bundle.main.url(forAuxiliaryExecutable: "ipmitool")?.path,
-           FileManager.default.isExecutableFile(atPath: bundled) {
-            return bundled
+        for path in candidatePaths where FileManager.default.isExecutableFile(atPath: path) {
+            return path
         }
-        return searchPaths.first { FileManager.default.isExecutableFile(atPath: $0) }
+        // Fall back to asking the shell, which also finds a non-standard install.
+        if let viaWhich = locateWithWhich(), FileManager.default.isExecutableFile(atPath: viaWhich) {
+            return viaWhich
+        }
+        return nil
+    }
+
+    /// Resolves `ipmitool` through `/usr/bin/which`.
+    ///
+    /// Inside the sandbox a plain `stat` can be refused for paths outside the
+    /// container, while the child process may still be allowed to read them, so this
+    /// cross-check avoids reporting "not installed" for a working installation.
+    private static func locateWithWhich() -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/which")
+        process.arguments = ["ipmitool"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        var environment = ProcessInfo.processInfo.environment
+        // A GUI app does not inherit the login shell PATH.
+        environment["PATH"] = [
+            environment["PATH"] ?? "",
+            "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin",
+            "/usr/bin", "/bin", "/usr/sbin", "/sbin",
+        ].joined(separator: ":")
+        process.environment = environment
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+        let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return nil }
+        let path = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return path?.isEmpty == false ? path : nil
+    }
+
+    /// Remembers a user-selected ipmitool location.
+    static func setCustomPath(_ path: String?) {
+        if let path, !path.isEmpty {
+            UserDefaults.standard.set(path, forKey: customPathDefaultsKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: customPathDefaultsKey)
+        }
     }
 
     var isAvailable: Bool { toolPath != nil }
