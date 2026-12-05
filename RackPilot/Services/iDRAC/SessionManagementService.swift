@@ -58,9 +58,17 @@ final class SessionManagementService: ObservableObject {
     /// Raw shape of the last read, shown on the page so a parsing problem is visible.
     @Published private(set) var diagnostic = "尚未读取"
 
-    private let service: iDRACService
+    private var service: iDRACService?
 
-    init(service: iDRACService) {
+    /// Created empty so the view can own it with `@StateObject`.
+    ///
+    /// Holding it in `@State` instead would not subscribe to `objectWillChange`, and
+    /// the page would keep rendering the empty first snapshot even after a successful
+    /// refresh.
+    init() {}
+
+    /// Binds the service once the page knows which iDRAC it is showing.
+    func attach(_ service: iDRACService) {
         self.service = service
     }
 
@@ -76,6 +84,11 @@ final class SessionManagementService: ObservableObject {
         // `racadm getssninfo` is the only complete source: it lists REDFISH, GUI and
         // SSH sessions, while `/redfish/v1/Sessions` omits the SSH and GUI ones that
         // are usually holding the slots.
+        guard let service else {
+            sessions = []
+            diagnostic = "尚未绑定服务"
+            return
+        }
         let own = await service.ownSSHSessionID
         do {
             let raw = try await service.racadmExecute("getssninfo")
@@ -142,6 +155,7 @@ final class SessionManagementService: ObservableObject {
         lastError = nil
         defer { isLoading = false }
         do {
+            guard let service else { return }
             let count = try await service.closeOtherSessions()
             lastActionResult = count > 0
                 ? "已关闭 \(count) 个其他会话，RackPilot 的通道保持不变。"
@@ -181,6 +195,9 @@ final class SessionManagementService: ObservableObject {
     /// Entries from `getssninfo` carry a numeric SSNID and are closed with
     /// `racadm closessn`; a Redfish path is closed through the API.
     private func close(_ session: RemoteSession) async throws {
+        guard let service else {
+            throw RackPilotError.notConnected
+        }
         if session.location.allSatisfy(\.isNumber) {
             try await service.closeRACADMSession(id: session.location)
         } else {

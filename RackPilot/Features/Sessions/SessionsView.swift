@@ -14,13 +14,15 @@ import SwiftUI
 
 struct SessionsView: View {
     @EnvironmentObject private var environment: AppEnvironment
-    @State private var manager: SessionManagementService?
+    /// `@StateObject`, not `@State`: only a state object forwards the service's
+    /// `objectWillChange`, which is what makes the list update after a refresh.
+    @StateObject private var manager = SessionManagementService()
     @State private var pendingRelease: RemoteSession?
     @State private var showReleaseOthers = false
 
     var body: some View {
         Group {
-            if let manager {
+            if environment.isConnected {
                 content(manager: manager)
             } else {
                 EmptyStateView(
@@ -31,13 +33,15 @@ struct SessionsView: View {
             }
         }
         .task(id: environment.selectedProfileID) {
-            rebuild()
+            guard let service = environment.service else { return }
+            manager.attach(service)
+            await manager.refresh()
             // Sessions change while the page is open (a new SSH channel, a browser tab
             // closing), so keep the list current instead of showing a stale snapshot.
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard !Task.isCancelled else { break }
-                if let manager { await manager.refresh() }
+                await manager.refresh()
             }
         }
     }
@@ -185,13 +189,5 @@ struct SessionsView: View {
         .foregroundStyle(.secondary)
     }
 
-    private func rebuild() {
-        guard let service = environment.service else {
-            manager = nil
-            return
-        }
-        let created = SessionManagementService(service: service)
-        manager = created
-        Task { await created.refresh() }
-    }
+
 }
