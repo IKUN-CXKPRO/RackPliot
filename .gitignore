@@ -112,6 +112,19 @@ CLAUDE.local.md
 .codex/
 .claude/settings.local.json
 .cursor/cache/
-# 项目指令与文档必须入库，不得忽略
-!AGENTS.md
-!docs/*.md
+AGENTS.MD
+
+
+ARCHITECTURE.md
+FEATURE-PARITY.md
+API-MAPPING.md
+ROADMAP.md 
+TESTING.md
+AGENTS.MD
+
+
+ARCHITECTURE.md
+FEATURE-PARITY.md
+API-MAPPING.md
+ROADMAP.md 
+TESTING.md
