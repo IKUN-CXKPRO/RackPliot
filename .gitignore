@@ -128,3 +128,9 @@ FEATURE-PARITY.md
 API-MAPPING.md
 ROADMAP.md 
 TESTING.md
+
+# Local-only research, tests, automation and agent memory
+Research/
+Tests/
+UITests/
+.workbuddy/
