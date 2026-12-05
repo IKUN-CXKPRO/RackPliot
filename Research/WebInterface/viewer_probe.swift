@@ -279,6 +279,31 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
           });
         })();
         """
+        target.evaluateJavaScript("""
+        (function () {
+          const x = new XMLHttpRequest();
+          x.open('GET', '/js/ViewerJS/viewer/websockethandler.js', false);
+          x.send(null);
+          return x.status === 200 ? x.responseText : 'HTTP-' + x.status;
+        })();
+        """) { [weak self] js, err in
+            guard let self else { return }
+            if let js = js as? String {
+                let out = ProcessInfo.processInfo.environment["PROBE_JS"] ?? "/tmp/websockethandler.js"
+                try? js.write(toFile: out, atomically: true, encoding: .utf8)
+                self.log("socket handler written: \(js.count) chars -> \(out)")
+            }
+        }
+        target.evaluateJavaScript("document.documentElement.outerHTML") { [weak self] html, err in
+            guard let self else { return }
+            if let html = html as? String {
+                let out = ProcessInfo.processInfo.environment["PROBE_OUT"] ?? "/tmp/viewer_dump.html"
+                try? html.write(toFile: out, atomically: true, encoding: .utf8)
+                self.log("viewer HTML written: \(html.count) chars -> \(out)")
+            } else if let err {
+                self.log("html dump error: \(err.localizedDescription)")
+            }
+        }
         target.evaluateJavaScript(script) { [weak self] result, error in
             guard let self else { return }
             if let error {
