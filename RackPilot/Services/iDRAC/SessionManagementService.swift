@@ -55,6 +55,8 @@ final class SessionManagementService: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var lastError: String?
     @Published private(set) var lastActionResult: String?
+    /// Raw shape of the last read, shown on the page so a parsing problem is visible.
+    @Published private(set) var diagnostic = "尚未读取"
 
     private let service: iDRACService
 
@@ -73,36 +75,38 @@ final class SessionManagementService: ObservableObject {
 
         // `racadm getssninfo` is the only complete source: it lists REDFISH, GUI and
         // SSH sessions, while `/redfish/v1/Sessions` omits the SSH and GUI ones that
-        // are usually holding the slots. Reading Redfish as well only produced
-        // duplicates and an extra half second of latency.
+        // are usually holding the slots.
+        let own = await service.ownSSHSessionID
         do {
-            sessions = try await loadRACADMSessions()
+            let raw = try await service.racadmExecute("getssninfo")
+            let parsed = RACADMClient.parseSessions(raw)
+            sessions = parsed.map { entry in
+                let source: RemoteSession.Source
+                switch entry.type.uppercased() {
+                case "SSH": source = .ssh
+                case "REDFISH": source = .redfish
+                default: source = .web
+                }
+                let ownSSH = own
+                return RemoteSession(
+                    id: "racadm-\(entry.sessionID)",
+                    source: source,
+                    userName: entry.userName,
+                    remoteID: entry.sessionID,
+                    location: entry.sessionID,
+                    ownedByApp: entry.sessionID == ownSSH,
+                    created: Self.parseRACADMDate(entry.loginTime),
+                    clientAddress: entry.clientAddress
+                )
+            }
+            // Visible on the page: if the raw output arrives but nothing parses, the
+            // difference shows up here instead of as an empty list.
+            let lines = raw.split(separator: "\n").count
+            diagnostic = "getssninfo 返回 \(raw.count) 字符 / \(lines) 行 → 解析 \(parsed.count) 条"
         } catch {
             sessions = []
+            diagnostic = "getssninfo 失败"
             lastError = "读取会话失败（racadm getssninfo）：\(error.localizedDescription)"
-        }
-    }
-
-    private func loadRACADMSessions() async throws -> [RemoteSession] {
-        let entries = try await service.racadmSessions()
-        let ownSSH = await service.ownSSHSessionID
-        return entries.map { entry in
-            let source: RemoteSession.Source
-            switch entry.type.uppercased() {
-            case "SSH": source = .ssh
-            case "REDFISH": source = .redfish
-            default: source = .web
-            }
-            return RemoteSession(
-                id: "racadm-\(entry.sessionID)",
-                source: source,
-                userName: entry.userName,
-                remoteID: entry.sessionID,
-                location: entry.sessionID,
-                ownedByApp: entry.sessionID == ownSSH,
-                created: Self.parseRACADMDate(entry.loginTime),
-                clientAddress: entry.clientAddress
-            )
         }
     }
 

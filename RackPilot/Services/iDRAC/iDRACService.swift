@@ -103,9 +103,10 @@ actor iDRACService {
 
     /// RACADM over SSH.
     ///
-    /// Created lazily: establishing an SSH channel costs a device session slot, and
-    /// most Redfish-only workflows never need it.
-    private var racadmStorage: RACADMClient?
+    /// A stored property created once in `init`: the client owns the SSH control
+    /// master, and rebuilding it would try to establish a second master on the same
+    /// socket path, which ssh refuses.
+    private let racadmClient: RACADMClient
     private let sshPort: Int
 
     /// RACADM session id of the SSH control master owned by this app.
@@ -117,19 +118,8 @@ actor iDRACService {
     /// RACADM session id of the SSH control master owned by this app.
     private(set) var ownSSHSessionID: String?
 
-    /// RACADM client, created on first use.
-    var racadm: RACADMClient {
-        if let racadmStorage { return racadmStorage }
-        let endpoint = SSHEndpoint.iDRAC(
-            host: profile.host,
-            username: profile.username,
-            password: password,
-            port: sshPort
-        )
-        let created = RACADMClient(transport: SSHTransport(endpoint: endpoint))
-        racadmStorage = created
-        return created
-    }
+    /// RACADM client backed by the persistent SSH control master.
+    var racadm: RACADMClient { racadmClient }
 
     /// Cached service root, used for capability detection.
     private(set) var root: JSONValue?
@@ -145,6 +135,16 @@ actor iDRACService {
             preferSessionAuth: profile.preferSessionAuth
         )
         self.wsman = WSManClient(baseURL: baseURL, username: profile.username, password: password)
+        self.racadmClient = RACADMClient(
+            transport: SSHTransport(
+                endpoint: .iDRAC(
+                    host: profile.host,
+                    username: profile.username,
+                    password: password,
+                    port: sshPort
+                )
+            )
+        )
     }
 
     // MARK: - Lifecycle

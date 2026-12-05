@@ -135,6 +135,7 @@ struct SessionsView: View {
                 if let status = environment.channelStatus {
                     KeyValueRow(key: "已预留通道", value: status)
                 }
+                KeyValueRow(key: "诊断", value: manager.diagnostic)
                 if manager.isLoading {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
