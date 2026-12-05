@@ -46,8 +46,10 @@ enum iDRACPath {
     static let lcEntries = manager + "/Logs/Lclog"
 
     static let accountService = manager + "/AccountService"
-    static let accounts = manager + "/AccountService/Accounts"
-    static let roles = manager + "/AccountService/Roles"
+    // Verified on iDRAC7 2.65.65.65: the account and role collections are siblings
+    // of AccountService, not children of it.
+    static let accounts = manager + "/Accounts"
+    static let roles = manager + "/Roles"
     static let managerEthernet = manager + "/EthernetInterfaces"
     static let networkProtocol = manager + "/NetworkProtocol"
     static let virtualMedia = manager + "/VirtualMedia"
@@ -158,16 +160,46 @@ actor iDRACService {
     func thermal() async throws -> RedfishResource { try await redfish.resource(iDRACPath.thermal) }
     func power() async throws -> RedfishResource { try await redfish.resource(iDRACPath.power) }
 
+    /// Temperature sensors.
+    ///
+    /// iDRAC7 exposes both a `Sensors/Temperatures` collection and the classic
+    /// `Thermal.Temperatures` array. When the host is powered off the collection
+    /// returns `SYS403 not found` while the embedded array still carries data, so
+    /// the embedded array is used as a fallback.
     func temperatures() async throws -> [RedfishResource] {
-        try await redfish.members(iDRACPath.temperatures)
+        if let members = try? await redfish.members(iDRACPath.temperatures), !members.isEmpty {
+            return members
+        }
+        let thermal = try await redfish.resource(iDRACPath.thermal)
+        return Self.embedded(thermal, key: "Temperatures", fallbackPrefix: iDRACPath.temperatures)
     }
 
     func fans() async throws -> [RedfishResource] {
-        try await redfish.members(iDRACPath.fans)
+        if let members = try? await redfish.members(iDRACPath.fans), !members.isEmpty {
+            return members
+        }
+        let thermal = try await redfish.resource(iDRACPath.thermal)
+        return Self.embedded(thermal, key: "Fans", fallbackPrefix: iDRACPath.fans)
     }
 
     func voltages() async throws -> [RedfishResource] {
-        try await redfish.members(iDRACPath.voltages)
+        if let members = try? await redfish.members(iDRACPath.voltages), !members.isEmpty {
+            return members
+        }
+        let power = try await redfish.resource(iDRACPath.power)
+        return Self.embedded(power, key: "Voltages", fallbackPrefix: iDRACPath.voltages)
+    }
+
+    /// Wraps items of an array embedded in a parent resource as resources.
+    private static func embedded(
+        _ parent: RedfishResource,
+        key: String,
+        fallbackPrefix: String
+    ) -> [RedfishResource] {
+        (parent.json[key]?.arrayValue ?? []).enumerated().map { index, item in
+            let path = item.odataID ?? "\(fallbackPrefix)/\(index)"
+            return RedfishResource(path: path, json: item)
+        }
     }
 
     func powerSupplies() async throws -> [RedfishResource] {
@@ -220,12 +252,28 @@ actor iDRACService {
 
     func logService(_ path: String) async throws -> RedfishResource { try await redfish.resource(path) }
 
-    /// Fetches every log entry of a service. iDRAC7 returns the full collection in
-    /// one response, so filtering happens client-side.
-    func logEntries(entriesPath: String, limit: Int = 5000) async throws -> [LogEntry] {
-        let json = try await redfish.get(entriesPath)
-        let members = json["Members"]?.arrayValue ?? []
-        return members.prefix(limit).enumerated().map { index, item in
+    /// Fetches log entries of a service.
+    ///
+    /// iDRAC7 returns at most 50 entries per response and its `Members@odata.nextLink`
+    /// is unreliable (empty for the SEL), so paging is driven explicitly with
+    /// `$top` / `$skip` until the collection is exhausted or `limit` is reached.
+    func logEntries(entriesPath: String, limit: Int = 2000, pageSize: Int = 50) async throws -> [LogEntry] {
+        var collected: [JSONValue] = []
+        var declared: Int?
+        var skip = 0
+        while collected.count < limit {
+            let json = try await redfish.get(entriesPath, query: [
+                URLQueryItem(name: "$top", value: String(pageSize)),
+                URLQueryItem(name: "$skip", value: String(skip)),
+            ])
+            if declared == nil { declared = json.int(at: "Members@odata.count") }
+            let members = json["Members"]?.arrayValue ?? []
+            if members.isEmpty { break }
+            collected.append(contentsOf: members)
+            if let declared, collected.count >= declared { break }
+            skip += members.count
+        }
+        return collected.prefix(limit).enumerated().map { index, item in
             LogEntry(json: item, fallbackID: String(index))
         }
     }
