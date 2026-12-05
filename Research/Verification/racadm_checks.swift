@@ -85,19 +85,29 @@ expect(!sensors.contains { $0.name.contains("<") }, "header rows skipped")
 // MARK: - Session parsing
 
 let sessionOutput = """
+SSNID Type      User                          IP Address Login Date/Time
 ---------------------------------------------------------------------------
-57    SSH               root                                         10.0.0.16 12/06/2026 04:03:57
-58    GUI               root                                         10.0.0.20 12/06/2026 04:10:11
+95    REDFISH   root                          10.0.0.16 12/06/2026 04:53:58
+96    GUI       root                          10.0.0.16 12/06/2026 04:55:01
+101   GUI       root                          10.0.0.16 05:02:56
+108   SSH       root                          10.0.0.16 05:07:48
 """
 
 let sessions = RACADMClient.parseSessions(sessionOutput)
-expectEqual(sessions.count, 2, "session count")
-expectEqual(sessions[0].sessionID, "57", "first session id")
-expectEqual(sessions[0].type, "SSH", "first session type")
+// The header row must not become a session.
+expectEqual(sessions.count, 4, "session count")
+expectEqual(sessions[0].sessionID, "95", "first session id")
+expectEqual(sessions[0].type, "REDFISH", "redfish session type")
 expectEqual(sessions[0].userName, "root", "first session user")
 expectEqual(sessions[0].clientAddress, "10.0.0.16", "first session address")
-expectEqual(sessions[0].loginTime, "12/06/2026 04:03:57", "first session time")
-expectEqual(sessions[1].type, "GUI", "second session type")
+expectEqual(sessions[0].loginTime, "12/06/2026 04:53:58", "first session time")
+
+// A row whose date was truncated must still yield the time, not the address.
+expectEqual(sessions[2].sessionID, "101", "truncated row id")
+expectEqual(sessions[2].loginTime, "05:02:56", "truncated row time")
+expectEqual(sessions[2].clientAddress, "10.0.0.16", "truncated row address")
+
+expectEqual(sessions[3].type, "SSH", "ssh session type")
 
 // The separator line and prose must be ignored.
 expectEqual(RACADMClient.parseSessions("---").count, 0, "separator ignored")
