@@ -235,9 +235,13 @@ final class ConsoleLaunchController: NSObject {
             URLQueryItem(name: "kvmPort", value: String(kvmPort)),
             URLQueryItem(name: "vmPriv", value: "false"),
             URLQueryItem(name: "title", value: hostName.isEmpty ? profile.host : hostName),
-            // The viewer takes its UI locale from the opener, but this value drives the
-            // keyboard layout, so request Chinese explicitly.
-            URLQueryItem(name: "lang", value: "zh"),
+            // `lang` selects the viewer's own resource table, which `assignLocale()`
+            // reads to build `strLanguage`. iDRAC7 only ships a subset of locales and an
+            // unknown value leaves `strLanguage` undefined, which aborts `launchKVM`
+            // partway through. The on-screen text comes from the opener's `localeObj`
+            // (the iDRAC session language, already Chinese), so `en` here keeps the UI
+            // Chinese while guaranteeing a locale table exists.
+            URLQueryItem(name: "lang", value: "en"),
             URLQueryItem(name: "aimSession", value: aimSession),
             URLQueryItem(name: "ST2", value: st2),
             URLQueryItem(name: "TokenName", value: tokenName),
@@ -265,8 +269,9 @@ final class ConsoleLaunchController: NSObject {
         guard !hasStartedViewer else { return }
         hasStartedViewer = true
         setPhase(.connecting)
+        // NOTE: this body is evaluated *inside* a function by `callAsyncJavaScript`,
+        // so wrapping it in an IIFE would discard the return value. Return directly.
         let script = """
-        (function () {
           if (typeof launchKVM !== 'function') { return 'no-launchKVM'; }
           var holder = document.getElementById('canvasParentDiv');
           if (!holder) { return 'no-canvas-holder'; }
@@ -287,7 +292,6 @@ final class ConsoleLaunchController: NSObject {
           // bLaunchViewer flag and a second call tears the session down instead.
           launchKVM(userArg, passArg, String(portArg), hostArg);
           return 'started:' + w + 'x' + h;
-        })();
         """
 
         let arguments: [String: Any] = [
@@ -444,15 +448,6 @@ extension ConsoleLaunchController: WKUIDelegate {
                 onViewerCreated?(child)
                 return child
             }
-            // RPViewer renders the video in its own window titled "HTML 5 Viewer" when it
-            // runs in popup mode. That window is the one that actually shows the server,
-            // so it becomes the displayed view instead of being parked off-screen.
-            child.evaluateJavaScript("document.title") { [weak self] title, _ in
-                guard let self, (title as? String) == "HTML 5 Viewer" else { return }
-                self.viewerWebView = child
-                self.onViewerCreated?(child)
-            }
-
             // Cap the parked windows: the viewer occasionally re-opens itself, and
             // without a limit every cycle would leave another window behind.
             guard auxiliaryWindows.count < 4 else {
