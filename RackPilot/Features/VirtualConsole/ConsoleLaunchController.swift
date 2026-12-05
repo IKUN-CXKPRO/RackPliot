@@ -47,15 +47,20 @@ final class ConsoleLaunchController: NSObject {
     private var canUseConsole = false
     private var hostName = ""
 
+    /// Configuration shared with the viewer web view.
+    ///
+    /// The login cookie lives in this configuration's data store, so the viewer must
+    /// be created from the very same store or it lands on the login page again.
+    let configuration: WKWebViewConfiguration
+
     init(profile: ConnectionProfile, password: String) {
         self.profile = profile
         self.password = password
 
         let configuration = WKWebViewConfiguration()
-        // A persistent store is required: the console viewer is opened in the same
-        // web view and relies on the session cookie set during login.
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+        self.configuration = configuration
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init()
         webView.navigationDelegate = self
