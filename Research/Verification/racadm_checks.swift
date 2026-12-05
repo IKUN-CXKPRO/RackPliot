@@ -154,5 +154,126 @@ expectEqual(
     "plain text unchanged"
 )
 
+
+// MARK: - Write operation builders
+
+// Command injection must be impossible: RACADM runs through a shell on the device.
+expect(RACADMOperations.isSafeToken("10.0.0.1"), "plain address is safe")
+expect(RACADMOperations.isSafeToken("No-Override"), "hyphenated value is safe")
+expect(RACADMOperations.isSafeToken("iDRAC.Embedded.1#SystemBoardInletTemp"), "FQDD is safe")
+expect(!RACADMOperations.isSafeToken("a; rm -rf /"), "semicolon rejected")
+expect(!RACADMOperations.isSafeToken("a | b"), "pipe rejected")
+expect(!RACADMOperations.isSafeToken("a && b"), "ampersand rejected")
+expect(!RACADMOperations.isSafeToken("`whoami`"), "backtick rejected")
+expect(!RACADMOperations.isSafeToken("$(id)"), "substitution rejected")
+expect(!RACADMOperations.isSafeToken("a\nb"), "newline rejected")
+expect(!RACADMOperations.isSafeToken("a\"b"), "double quote rejected")
+expect(!RACADMOperations.isSafeToken(""), "empty rejected")
+
+let powerOn = RACADMOperations.power(.powerUp)
+expectEqual(powerOn.command, "serveraction powerup", "power on command")
+expect(!powerOn.isDestructive, "power on is not destructive")
+
+let hardReset = RACADMOperations.power(.hardReset)
+expectEqual(hardReset.command, "serveraction hardreset", "hard reset command")
+expect(hardReset.isDestructive, "hard reset is destructive")
+
+let nmi = RACADMOperations.power(.nmi)
+expect(nmi.isDestructive, "nmi is destructive")
+
+// Sensor threshold writes require a writable sensor and a configuration key.
+let writableSensor = RACADMSensor(
+    key: "iDRAC.Embedded.1#SystemBoardInletTemp",
+    name: "System Board Inlet Temp",
+    type: "TEMPERATURE",
+    status: "Ok",
+    reading: "26C",
+    lowerCritical: "-7C",
+    upperCritical: "47C",
+    lowerNonCritical: "3C",
+    upperNonCritical: "42C",
+    thresholdsWritable: true
+)
+let threshold = try RACADMOperations.setSensorThreshold(
+    sensor: writableSensor,
+    lowerNonCritical: 5,
+    upperNonCritical: 40
+)
+expectEqual(
+    threshold.command,
+    "set iDRAC.Embedded.1#SystemBoardInletTemp lnc=5 unc=40",
+    "threshold command"
+)
+expect(!threshold.isDestructive, "threshold write is not destructive")
+
+var readOnlySensor = writableSensor
+readOnlySensor.thresholdsWritable = false
+do {
+    _ = try RACADMOperations.setSensorThreshold(sensor: readOnlySensor, lowerNonCritical: 5, upperNonCritical: nil)
+    expect(false, "read only sensor must be rejected")
+} catch {
+    expect(true, "read only sensor rejected")
+}
+
+var keylessSensor = writableSensor
+keylessSensor.key = ""
+do {
+    _ = try RACADMOperations.setSensorThreshold(sensor: keylessSensor, lowerNonCritical: 5, upperNonCritical: nil)
+    expect(false, "sensor without key must be rejected")
+} catch {
+    expect(true, "sensor without key rejected")
+}
+
+do {
+    _ = try RACADMOperations.setSensorThreshold(sensor: writableSensor, lowerNonCritical: nil, upperNonCritical: nil)
+    expect(false, "empty threshold change must be rejected")
+} catch {
+    expect(true, "empty threshold change rejected")
+}
+
+// Configuration writes reject injected values.
+do {
+    _ = try RACADMOperations.setConfig(object: "iDRAC.Embedded.1.NIC.1#cfgNetTuningNicSpeed", value: "1000", title: "速率")
+    expect(true, "valid config accepted")
+} catch {
+    expect(false, "valid config must be accepted")
+}
+do {
+    _ = try RACADMOperations.setConfig(object: "obj", value: "1; reboot", title: "注入")
+    expect(false, "injected config value must be rejected")
+} catch {
+    expect(true, "injected config value rejected")
+}
+
+// Alert destination index range.
+do {
+    _ = try RACADMOperations.setAlertDestination(index: 0, value: "10.0.0.1")
+    expect(false, "index 0 must be rejected")
+} catch {
+    expect(true, "index 0 rejected")
+}
+do {
+    _ = try RACADMOperations.setAlertDestination(index: 17, value: "10.0.0.1")
+    expect(false, "index 17 must be rejected")
+} catch {
+    expect(true, "index 17 rejected")
+}
+
+// Destructive operations must be marked as such.
+expect(RACADMOperations.clearSEL().isDestructive, "clear SEL is destructive")
+expect(RACADMOperations.clearLifecycleLog().isDestructive, "clear LC log is destructive")
+expect(RACADMOperations.factoryDefaults().isDestructive, "factory defaults is destructive")
+expect(RACADMOperations.resetiDRAC().isDestructive, "iDRAC reset is destructive")
+expect(RACADMOperations.rollbackFirmware().isDestructive, "firmware rollback is destructive")
+
+// Session ids must be numeric.
+do {
+    _ = try RACADMOperations.closeSession(id: "1; reboot")
+    expect(false, "non numeric session id must be rejected")
+} catch {
+    expect(true, "non numeric session id rejected")
+}
+expectEqual(try RACADMOperations.closeSession(id: "57").command, "closessn -i 57", "close session command")
+
 print(failures == 0 ? "ALL PASS (\(checks) checks)" : "FAILURES: \(failures)/\(checks)")
 exit(failures == 0 ? 0 : 1)
