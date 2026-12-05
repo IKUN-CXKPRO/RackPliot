@@ -248,36 +248,89 @@ final class ConsoleLaunchController: NSObject {
     }
 
     /// Starts the viewer, which is what actually opens the video socket.
+    ///
+    /// `launchKVM` sizes the canvas from `canvasParentDiv.clientWidth/Height`. That
+    /// element is still 0×0 right after the popup finishes loading, because SwiftUI has
+    /// not laid the container out yet, so starting immediately produced a 0×0 canvas
+    /// and a blank console. The call is therefore delayed until the container reports a
+    /// usable size.
     private func startViewer(in viewer: WKWebView) {
         setPhase(.connecting)
         let script = """
         (function () {
           if (typeof launchKVM !== 'function') { return 'no-launchKVM'; }
+          var holder = document.getElementById('canvasParentDiv');
+          if (holder && window.innerWidth > 0 && window.innerHeight > 0) {
+            holder.style.width = (window.innerWidth - 8) + 'px';
+            holder.style.height = (window.innerHeight - 60) + 'px';
+          }
           try {
             launchKVM(userArg, passArg, String(portArg), hostArg);
             return 'started';
           } catch (e) { return 'error: ' + e; }
         })();
         """
-        viewer.callAsyncJavaScript(
-            script,
-            arguments: [
-                "userArg": profile.username,
-                "passArg": password,
-                "portArg": kvmPort,
-                "hostArg": profile.host,
-            ],
-            in: nil,
-            in: .page
-        ) { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case let .success(value):
-                if let text = value as? String, text != "started" {
-                    self.setPhase(.failed("启动控制台失败：\(text)"))
+        let arguments: [String: Any] = [
+            "userArg": profile.username,
+            "passArg": password,
+            "portArg": kvmPort,
+            "hostArg": profile.host,
+        ]
+
+        // Retry until the page reports a non-zero viewport, then start once.
+        func attempt(_ remaining: Int) {
+            viewer.evaluateJavaScript("JSON.stringify({w: window.innerWidth, h: window.innerHeight})") { [weak self] sizeResult, _ in
+                guard let self else { return }
+                let size = (sizeResult as? String) ?? ""
+                let usable = !size.contains("\"w\":0") && !size.isEmpty && size != "null"
+                guard usable || remaining <= 0 else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                        attempt(remaining - 1)
+                    }
+                    return
                 }
-            case let .failure(error):
-                self.setPhase(.failed("启动控制台失败：\(error.localizedDescription)"))
+                viewer.callAsyncJavaScript(script, arguments: arguments, in: nil, in: .page) { result in
+                    switch result {
+                    case let .success(value):
+                        if let text = value as? String, text != "started" {
+                            self.setPhase(.failed("启动控制台失败：\(text)"))
+                        } else {
+                            self.pollForFrames(in: viewer, remaining: 25)
+                        }
+                    case let .failure(error):
+                        self.setPhase(.failed("启动控制台失败：\(error.localizedDescription)"))
+                    }
+                }
+            }
+        }
+        attempt(25)
+    }
+
+    /// Watches the canvas until it receives a real frame.
+    ///
+    /// The viewer starts at the HTML default size and only grows once video data
+    /// arrives, so a canvas larger than that default is a reliable "frames flowing"
+    /// signal and lets the status line stop saying "connecting".
+    private func pollForFrames(in viewer: WKWebView, remaining: Int) {
+        guard remaining > 0 else {
+            setPhase(.failed("控制台已连接，但未收到画面数据。请确认 iDRAC 的远程控制已启用。"))
+            return
+        }
+        let script = """
+        (function () {
+          var c = document.getElementById('kvmCanvas');
+          return JSON.stringify({ w: c ? c.width : 0, h: c ? c.height : 0 });
+        })();
+        """
+        viewer.evaluateJavaScript(script) { [weak self] result, _ in
+            guard let self else { return }
+            let text = (result as? String) ?? ""
+            if !text.contains("\"w\":300") && !text.contains("\"w\":0") && !text.isEmpty {
+                self.setPhase(.streaming)
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                self.pollForFrames(in: viewer, remaining: remaining - 1)
             }
         }
     }
