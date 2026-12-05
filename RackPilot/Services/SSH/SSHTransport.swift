@@ -81,28 +81,31 @@ struct SSHCommandResult: Sendable, Equatable {
         Self.stripControlSequences(standardOutput)
     }
 
-    /// Removes ANSI escape sequences and carriage-return rewrites.
+    /// Removes ANSI escape sequences and carriage returns.
     ///
     /// iDRAC7 emits `\r\n` and occasional colour codes on its CLI, which would
     /// otherwise leak into parsed values.
+    ///
+    /// Iteration is over Unicode scalars rather than `Character`s on purpose: Swift
+    /// treats CRLF as a single grapheme cluster, so comparing `Character` against
+    /// `"\r"` never matches and the carriage return would survive.
     static func stripControlSequences(_ text: String) -> String {
         var result = ""
-        result.reserveCapacity(text.count)
-        var iterator = text.makeIterator()
+        result.reserveCapacity(text.unicodeScalars.count)
         var pendingEscape = false
 
-        while let character = iterator.next() {
+        for scalar in text.unicodeScalars {
             if pendingEscape {
                 // Consume until a letter terminates the CSI/OSC sequence.
-                if character.isLetter { pendingEscape = false }
+                if CharacterSet.letters.contains(scalar) { pendingEscape = false }
                 continue
             }
-            if character == "\u{1B}" {
+            if scalar == "\u{1B}" {
                 pendingEscape = true
                 continue
             }
-            if character == "\r" { continue }
-            result.append(character)
+            if scalar == "\r" { continue }
+            result.unicodeScalars.append(scalar)
         }
         return result
     }
