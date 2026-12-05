@@ -66,6 +66,15 @@ final class BiosViewModel: FeatureViewModel {
         actionMessage = ok ? "已写入待应用设置，服务器重启后生效。" : nil
     }
 
+    /// Writes the one-time boot target; applies on the next host reset.
+    func applyBootOverride(target: String, service: iDRACService) async {
+        let ok = await performAction {
+            try await service.setBootOverride(target: target, enabled: "Once")
+            self.system = try? await service.system()
+        }
+        actionMessage = ok ? "一次性启动目标已设置为 \(target)。" : nil
+    }
+
     func clearStaged(service: iDRACService) async {
         let ok = await performAction {
             // iDRAC7 clears the staged object by deleting the Settings resource.
@@ -80,6 +89,8 @@ struct BiosView: View {
     @EnvironmentObject private var environment: AppEnvironment
     @StateObject private var model = BiosViewModel()
     @State private var showStageConfirmation = false
+    @State private var bootTarget = ""
+    @State private var showBootConfirm = false
 
     var body: some View {
         FeatureScaffold(
@@ -115,6 +126,19 @@ struct BiosView: View {
             }
         }
         .task { await reload() }
+        .sheet(isPresented: $showBootConfirm) {
+            DestructiveConfirmation(
+                title: "确认设置一次性启动",
+                message: "将把下一次启动目标设置为 \(bootTarget)，重启后生效。",
+                confirmTitle: "设置",
+                onConfirm: {
+                    showBootConfirm = false
+                    let target = bootTarget
+                    Task { await model.applyBootOverride(target: target, service: environment.service!) }
+                },
+                onCancel: { showBootConfirm = false }
+            )
+        }
         .sheet(isPresented: $showStageConfirmation) {
             DestructiveConfirmation(
                 title: "确认写入 BIOS 设置",
