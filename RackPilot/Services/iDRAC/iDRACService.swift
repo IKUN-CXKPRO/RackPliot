@@ -83,12 +83,34 @@ actor iDRACService {
     private(set) var wsman: WSManClient
     private(set) var isConnected = false
 
+    /// RACADM over SSH.
+    ///
+    /// Created lazily: establishing an SSH channel costs a device session slot, and
+    /// most Redfish-only workflows never need it.
+    private var racadmStorage: RACADMClient?
+    private let sshPort: Int
+
+    /// RACADM client, created on first use.
+    var racadm: RACADMClient {
+        if let racadmStorage { return racadmStorage }
+        let endpoint = SSHEndpoint.iDRAC(
+            host: profile.host,
+            username: profile.username,
+            password: password,
+            port: sshPort
+        )
+        let created = RACADMClient(transport: SSHTransport(endpoint: endpoint))
+        racadmStorage = created
+        return created
+    }
+
     /// Cached service root, used for capability detection.
     private(set) var root: JSONValue?
 
-    init(profile: ConnectionProfile, password: String) {
+    init(profile: ConnectionProfile, password: String, sshPort: Int = 22) {
         self.profile = profile
         self.password = password
+        self.sshPort = sshPort
         let baseURL = profile.baseURL ?? URL(string: "https://\(profile.host)")!
         self.redfish = RedfishClient(
             baseURL: baseURL,
@@ -117,6 +139,41 @@ actor iDRACService {
     func disconnect() async {
         await redfish.logout()
         isConnected = false
+    }
+
+    // MARK: - RACADM backed capabilities
+
+    /// Temperature sensors with thresholds, from `racadm getsensorinfo`.
+    func racadmSensors() async throws -> [RACADMSensor] {
+        try await racadm.sensors()
+    }
+
+    /// Sessions currently open on the device, including SSH and GUI sessions.
+    func racadmSessions() async throws -> [RACADMSession] {
+        try await racadm.sessions()
+    }
+
+    /// Closes a session by its RACADM session id.
+    ///
+    /// Used by session management for sessions the Redfish API cannot see
+    /// (SSH and web GUI sessions).
+    func closeRACADMSession(id: String) async throws {
+        guard id.allSatisfy(\.isNumber) else {
+            throw RackPilotError.unsupported("无效的会话 ID：\(id)")
+        }
+        _ = try await racadm.executeChecked("closessn -i \(id)")
+    }
+
+    /// Runs an arbitrary RACADM subcommand.
+    ///
+    /// Callers are responsible for confirming destructive commands with the user.
+    func racadmExecute(_ subcommand: String, timeout: TimeInterval = 60) async throws -> String {
+        try await racadm.executeChecked(subcommand, timeout: timeout)
+    }
+
+    /// Reads an iDRAC configuration group as key/value pairs.
+    func racadmConfig(group: String) async throws -> [RACADMKeyValue] {
+        try await racadm.keyValues(group)
     }
 
     var redfishVersion: String? { root?.string(at: "RedfishVersion") }
