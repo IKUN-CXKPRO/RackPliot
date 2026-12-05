@@ -157,11 +157,9 @@ struct DashboardView: View {
                     Label(message, systemImage: "checkmark.circle")
                         .foregroundStyle(.green)
                 }
-                // Identity first: model, service tag and versions are what the user
-                // checks when opening the overview, before the live metrics.
-                inventorySection
                 statusTiles
                 quickActions
+                inventorySection
                 healthSection
                 recentEventsSection
             }
