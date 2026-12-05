@@ -46,16 +46,21 @@ final class DashboardViewModel: FeatureViewModel {
 
             let controllers = (try? await service.storageControllers()) ?? []
             self.storageControllers = controllers
-            // Counts come from `Members@odata.count`; fetching every drive and volume
-            // body just to count them cost 21+ requests on this server.
-            async let driveCountTask = service.memberCount(
-                of: controllers.map { $0.path + "/Drives" }
-            )
-            async let volumeCountTask = service.memberCount(
+            // iDRAC7 embeds drives in the controller resource itself
+            // (`Drives` plus `Drives@odata.count`); there is no `/Drives` sub-collection,
+            // so requesting one returned 404 and the count stayed at zero. Volumes *are*
+            // a separate collection, which is why only that one showed a value.
+            self.driveCount = controllers.reduce(0) { total, controller in
+                // Direct key lookup: `int(at:)` treats "." as a path separator and
+                // "Drives@odata.count" contains a dot, so the path form would miss.
+                let count = controller.json["Drives@odata.count"]?.intValue
+                    ?? controller.json["Drives"]?.arrayValue?.count
+                    ?? 0
+                return total + count
+            }
+            self.volumeCount = await service.memberCount(
                 of: controllers.map { $0.path + "/Volumes" }
             )
-            self.driveCount = await driveCountTask
-            self.volumeCount = await volumeCountTask
 
             // The overview only shows a dozen entries. Reading 400 of them meant eight
             // sequential pages at ~0.5 s each, which is what made the overview slow.
