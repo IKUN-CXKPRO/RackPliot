@@ -26,6 +26,21 @@ final class ThermalViewModel: FeatureViewModel {
     @Published var samples: [ThermalSample] = []
     @Published var isPolling = false
 
+    func exportCSV() -> String {
+        var lines = ["name,reading_celsius,warning_threshold,critical_threshold,state"]
+        for sensor in temperatures {
+            let fields = [
+                sensor.json.string(at: "Name") ?? "",
+                sensor.json.string(at: "ReadingCelsius") ?? "",
+                sensor.json.string(at: "UpperThresholdNonCritical") ?? "",
+                sensor.json.string(at: "UpperThresholdCritical") ?? "",
+                sensor.json.string(at: "Status.State") ?? "",
+            ].map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" }
+            lines.append(fields.joined(separator: ","))
+        }
+        return lines.joined(separator: "\n")
+    }
+
     func load(service: iDRACService) async {
         await perform {
             self.thermal = try await service.thermal()
@@ -68,6 +83,7 @@ struct ThermalView: View {
     @EnvironmentObject private var environment: AppEnvironment
     @StateObject private var model = ThermalViewModel()
     @State private var selectedSensor: String?
+    @State private var exportDocument: ExportDocument?
 
     var body: some View {
         FeatureScaffold(
@@ -79,6 +95,8 @@ struct ThermalView: View {
             hasContent: model.thermal != nil,
             refresh: { await reload() },
             toolbar: AnyView(
+                HStack(spacing: 8) {
+                Button("导出 CSV") { exportDocument = ExportDocument(text: model.exportCSV()) }
                 Toggle(model.isPolling ? "停止实时采样" : "实时采样（5 秒）", isOn: Binding(
                     get: { model.isPolling },
                     set: { enabled in
@@ -91,6 +109,7 @@ struct ThermalView: View {
                 ))
                 .toggleStyle(.switch)
                 .controlSize(.small)
+                }
             )
         ) {
             VStack(alignment: .leading, spacing: 16) {
@@ -102,6 +121,9 @@ struct ThermalView: View {
         }
         .task { await reload() }
         .onDisappear { model.stopPolling() }
+        .sheet(item: $exportDocument) { document in
+            ExportSheet(document: document, suggestedName: "rackpilot-thermal.csv")
+        }
     }
 
     private func reload() async {
