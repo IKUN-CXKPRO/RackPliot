@@ -30,7 +30,16 @@ struct SessionsView: View {
                 )
             }
         }
-        .task(id: environment.selectedProfileID) { rebuild() }
+        .task(id: environment.selectedProfileID) {
+            rebuild()
+            // Sessions change while the page is open (a new SSH channel, a browser tab
+            // closing), so keep the list current instead of showing a stale snapshot.
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard !Task.isCancelled else { break }
+                if let manager { await manager.refresh() }
+            }
+        }
     }
 
     @ViewBuilder

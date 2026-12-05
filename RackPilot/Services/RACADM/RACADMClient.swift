@@ -214,23 +214,51 @@ actor RACADMClient {
 
     /// Parses `racadm getssninfo` output.
     ///
-    /// Columns are whitespace separated: id, type, user, client address, login time.
+    /// Real output on iDRAC7 2.65.65.65:
+    ///
+    /// ```
+    /// SSNID Type      User                          IP Address Login Date/Time
+    /// ---------------------------------------------------------------------------
+    /// 95    REDFISH   root                          10.0.0.16 12/06/2026 04:53:58
+    /// 101   GUI       root                          10.0.0.16 05:02:56
+    /// ```
+    ///
+    /// Columns are space separated but not aligned, and the date is occasionally
+    /// truncated when the console is narrow, so the timestamp is read from the right
+    /// rather than by fixed position.
     static func parseSessions(_ output: String) -> [RACADMSession] {
         output.split(separator: "\n").compactMap { line in
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty, !trimmed.hasPrefix("-") else { return nil }
             let columns = trimmed.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
             guard columns.count >= 5, Int(columns[0]) != nil else { return nil }
-            // The login time is "MM/DD/YYYY HH:MM:SS"; rejoin the last two tokens.
-            let time = columns.count >= 6
-                ? columns[(columns.count - 2)...].joined(separator: " ")
-                : columns.last ?? ""
+
+            // The header row has "SSNID" as first token, which fails the Int check above.
+            var tokens = columns
+            let sessionID = tokens.removeFirst()
+            let type = tokens.isEmpty ? "" : tokens.removeFirst()
+            guard !type.isEmpty else { return nil }
+            let userName = tokens.isEmpty ? "" : tokens.removeFirst()
+
+            // Timestamp: the trailing "HH:MM:SS" and, when present, the "MM/DD/YYYY"
+            // before it. Everything between the user name and the timestamp is the
+            // client address.
+            var timeTokens: [String] = []
+            if let last = tokens.last, last.contains(":") {
+                timeTokens.insert(tokens.removeLast(), at: 0)
+            }
+            if let last = tokens.last, last.contains("/"), last.split(separator: "/").count == 3 {
+                timeTokens.insert(tokens.removeLast(), at: 0)
+            }
+            let loginTime = timeTokens.joined(separator: " ")
+            let clientAddress = tokens.joined(separator: " ")
+
             return RACADMSession(
-                sessionID: columns[0],
-                type: columns[1],
-                userName: columns[2],
-                clientAddress: columns[3],
-                loginTime: time
+                sessionID: sessionID,
+                type: type.uppercased(),
+                userName: userName,
+                clientAddress: clientAddress,
+                loginTime: loginTime
             )
         }
     }

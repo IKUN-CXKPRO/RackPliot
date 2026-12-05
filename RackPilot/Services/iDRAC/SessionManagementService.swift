@@ -71,62 +71,31 @@ final class SessionManagementService: ObservableObject {
         lastError = nil
         defer { isLoading = false }
 
-        var collected: [RemoteSession] = []
-        var errors: [String] = []
-
+        // `racadm getssninfo` is the only complete source: it lists REDFISH, GUI and
+        // SSH sessions, while `/redfish/v1/Sessions` omits the SSH and GUI ones that
+        // are usually holding the slots. Reading Redfish as well only produced
+        // duplicates and an extra half second of latency.
         do {
-            collected.append(contentsOf: try await loadRedfishSessions())
+            sessions = try await loadRACADMSessions()
         } catch {
-            errors.append("Redfish：\(error.localizedDescription)")
+            sessions = []
+            lastError = "读取会话失败（racadm getssninfo）：\(error.localizedDescription)"
         }
-        do {
-            collected.append(contentsOf: try await loadRACADMSessions())
-        } catch {
-            errors.append("RACADM：\(error.localizedDescription)")
-        }
-
-        sessions = collected.sorted { lhs, rhs in
-            (Int(lhs.remoteID) ?? 0) > (Int(rhs.remoteID) ?? 0)
-        }
-        if !errors.isEmpty {
-            lastError = "部分会话来源读取失败 —— " + errors.joined(separator: "；")
-        }
-    }
-
-    private func loadRedfishSessions() async throws -> [RemoteSession] {
-        let owned = Set(await service.ownedSessionLocations)
-        let collection = try await service.redfish.get(iDRACPath.sessions)
-        let members = collection["Members"]?.arrayValue ?? []
-        var result: [RemoteSession] = []
-        for member in members {
-            guard let path = member.odataID else { continue }
-            let location = Self.normalize(path)
-            // The detail read is best-effort: a session can disappear mid-refresh.
-            let detail = (try? await service.redfish.get(location)) ?? .object([:])
-            result.append(
-                RemoteSession(
-                    id: "redfish-\(location)",
-                    source: .redfish,
-                    userName: detail.string(at: "UserName") ?? "",
-                    remoteID: detail.string(at: "Id")
-                        ?? location.split(separator: "/").last.map(String.init) ?? "",
-                    location: location,
-                    ownedByApp: owned.contains(location),
-                    created: Self.parseDate(detail.string(at: "Created")),
-                    clientAddress: ""
-                )
-            )
-        }
-        return result
     }
 
     private func loadRACADMSessions() async throws -> [RemoteSession] {
         let entries = try await service.racadmSessions()
         let ownSSH = await service.ownSSHSessionID
         return entries.map { entry in
-            RemoteSession(
+            let source: RemoteSession.Source
+            switch entry.type.uppercased() {
+            case "SSH": source = .ssh
+            case "REDFISH": source = .redfish
+            default: source = .web
+            }
+            return RemoteSession(
                 id: "racadm-\(entry.sessionID)",
-                source: entry.type.uppercased() == "SSH" ? .ssh : .web,
+                source: source,
                 userName: entry.userName,
                 remoteID: entry.sessionID,
                 location: entry.sessionID,
@@ -203,12 +172,15 @@ final class SessionManagementService: ObservableObject {
         await refresh()
     }
 
+    /// Closes a session using whichever channel its identifier belongs to.
+    ///
+    /// Entries from `getssninfo` carry a numeric SSNID and are closed with
+    /// `racadm closessn`; a Redfish path is closed through the API.
     private func close(_ session: RemoteSession) async throws {
-        switch session.source {
-        case .redfish:
-            try await service.redfish.delete(session.location)
-        case .ssh, .web:
+        if session.location.allSatisfy(\.isNumber) {
             try await service.closeRACADMSession(id: session.location)
+        } else {
+            try await service.redfish.delete(session.location)
         }
     }
 
