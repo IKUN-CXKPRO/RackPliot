@@ -41,6 +41,14 @@ actor RedfishClient {
     /// spin forever, but a long-lived connection can still recover later.
     private var reauthBudget = 2
 
+    /// Cached reads, so page navigation does not re-request every collection.
+    private let cache = ResponseCache()
+
+    /// Cache statistics, surfaced by the diagnostics page.
+    var cacheStatistics: (hits: Int, misses: Int, count: Int) {
+        get async { await cache.statistics }
+    }
+
     init(baseURL: URL, credentials: Credentials, preferSessionAuth: Bool = true, timeout: TimeInterval = 30) {
         self.http = HTTPClient(baseURL: baseURL, timeout: timeout)
         self.credentials = credentials
@@ -109,8 +117,33 @@ actor RedfishClient {
     /// GET with explicit OData query parameters (`$top`, `$skip`, `$filter`, ...).
     func get(_ path: String, query: [URLQueryItem]) async throws -> JSONValue {
         beginRequest()
-        let response = try await send(path: Self.normalize(path), method: "GET", body: nil, query: query)
-        return try decode(response)
+        let normalized = Self.normalize(path)
+        let key = Self.cacheKey(path: normalized, query: query)
+        if query.isEmpty, let cached = await cache.value(for: key) {
+            return cached
+        }
+        let response = try await send(path: normalized, method: "GET", body: nil, query: query)
+        let value = try decode(response)
+        // Only unfiltered reads are cached: a query such as $skip returns a slice and
+        // must never be served for a different page of the same collection.
+        if query.isEmpty {
+            await cache.store(value, for: key)
+        }
+        return value
+    }
+
+    /// Clears cached reads, used when the connection changes.
+    func clearCache() async {
+        await cache.removeAll()
+    }
+
+    private static func cacheKey(path: String, query: [URLQueryItem]) -> String {
+        guard !query.isEmpty else { return path }
+        let suffix = query
+            .map { "\($0.name)=\($0.value ?? "")" }
+            .sorted()
+            .joined(separator: "&")
+        return path + "?" + suffix
     }
 
     func resource(_ path: String, expand: Int? = nil) async throws -> RedfishResource {
@@ -153,6 +186,7 @@ actor RedfishClient {
     @discardableResult
     func post(_ path: String, json: [String: Any]) async throws -> JSONValue {
         beginRequest()
+        await cache.invalidate(prefix: Self.parentPath(of: path))
         let body = try JSONSerialization.data(withJSONObject: json)
         let response = try await send(path: Self.normalize(path), method: "POST", body: body)
         return (try? decode(response)) ?? .null
@@ -161,6 +195,7 @@ actor RedfishClient {
     @discardableResult
     func patch(_ path: String, json: [String: Any]) async throws -> JSONValue {
         beginRequest()
+        await cache.invalidate(prefix: Self.parentPath(of: path))
         let body = try JSONSerialization.data(withJSONObject: json)
         let response = try await send(path: Self.normalize(path), method: "PATCH", body: body)
         return (try? decode(response)) ?? .null
@@ -169,6 +204,7 @@ actor RedfishClient {
     @discardableResult
     func delete(_ path: String) async throws -> JSONValue {
         beginRequest()
+        await cache.invalidate(prefix: Self.parentPath(of: path))
         let response = try await send(path: Self.normalize(path), method: "DELETE", body: nil)
         return (try? decode(response)) ?? .null
     }
@@ -263,6 +299,15 @@ actor RedfishClient {
         sessionToken = nil
         _ = try? await send(path: normalized, method: "DELETE", body: nil, allowReauth: false)
         ownedLocations.remove(normalized)
+    }
+
+    /// Parent path of a member, so a write also drops its collection.
+    private static func parentPath(of path: String) -> String {
+        let normalized = normalize(path)
+        guard let index = normalized.lastIndex(of: "/"), index != normalized.startIndex else {
+            return normalized
+        }
+        return String(normalized[..<index])
     }
 
     /// Restores the re-authentication budget. Called at the start of each top-level request.
