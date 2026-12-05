@@ -84,6 +84,11 @@ actor RedfishClient {
     func get(_ path: String, expand: Int? = nil) async throws -> JSONValue {
         var query: [URLQueryItem] = []
         if let expand { query.append(URLQueryItem(name: "$expand", value: ".($levels=\(expand))")) }
+        return try await get(path, query: query)
+    }
+
+    /// GET with explicit OData query parameters (`$top`, `$skip`, `$filter`, ...).
+    func get(_ path: String, query: [URLQueryItem]) async throws -> JSONValue {
         let response = try await send(path: Self.normalize(path), method: "GET", body: nil, query: query)
         return try decode(response)
     }
