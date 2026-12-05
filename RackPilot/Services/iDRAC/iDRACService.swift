@@ -1,0 +1,444 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+//  iDRACService.swift
+//  RackPilot
+//
+//  The single facade every feature view model talks to. It owns protocol
+//  selection (Redfish → WS-Man → legacy web/RACADM) and the verified resource
+//  paths of iDRAC7 firmware 2.65.65.65.
+//
+
+import Foundation
+
+/// Resource paths verified against a real iDRAC7 (see Research/Redfish/RED-DISCOVERY.md).
+enum iDRACPath {
+    static let root = "/redfish/v1/"
+    static let systems = "/redfish/v1/Systems"
+    static let system = "/redfish/v1/Systems/System.Embedded.1"
+    static let chassis = "/redfish/v1/Chassis/System.Embedded.1"
+    static let manager = "/redfish/v1/Managers/iDRAC.Embedded.1"
+
+    static let thermal = chassis + "/Thermal"
+    static let power = chassis + "/Power"
+    static let sensors = chassis + "/Sensors"
+    static let temperatures = sensors + "/Temperatures"
+    static let fans = sensors + "/Fans"
+    static let voltages = sensors + "/Voltages"
+    static let assembly = chassis + "/Assembly"
+
+    static let processors = system + "/Processors"
+    static let memory = system + "/Memory"
+    static let storage = system + "/Storage"
+    static let simpleStorage = system + "/SimpleStorage/Controllers"
+    static let pcieDevices = system + "/PCIeDevice"
+    static let pcieFunctions = system + "/PCIeFunction"
+    static let networkAdapters = system + "/NetworkAdapters"
+    static let networkInterfaces = system + "/NetworkInterfaces"
+    static let ethernetInterfaces = system + "/EthernetInterfaces"
+    static let bootOptions = system + "/BootOptions"
+    static let bios = system + "/Bios"
+    static let biosSettings = system + "/Bios/Settings"
+
+    static let logServices = manager + "/LogServices"
+    static let selLogService = manager + "/LogServices/Sel"
+    static let lcLogService = manager + "/LogServices/Lclog"
+    static let selEntries = manager + "/Logs/Sel"
+    static let lcEntries = manager + "/Logs/Lclog"
+
+    static let accountService = manager + "/AccountService"
+    static let accounts = manager + "/AccountService/Accounts"
+    static let roles = manager + "/AccountService/Roles"
+    static let managerEthernet = manager + "/EthernetInterfaces"
+    static let networkProtocol = manager + "/NetworkProtocol"
+    static let virtualMedia = manager + "/VirtualMedia"
+    static let hostInterfaces = manager + "/HostInterfaces"
+    static let serialInterfaces = manager + "/SerialInterfaces"
+
+    static let sessions = "/redfish/v1/Sessions"
+    static let sessionService = "/redfish/v1/SessionService"
+    static let taskService = "/redfish/v1/TaskService"
+    static let tasks = "/redfish/v1/TaskService/Tasks"
+    static let updateService = "/redfish/v1/UpdateService"
+    static let firmwareInventory = "/redfish/v1/UpdateService/FirmwareInventory"
+    static let eventService = "/redfish/v1/EventService"
+    static let eventSubscriptions = "/redfish/v1/EventService/Subscriptions"
+    static let registries = "/redfish/v1/Registries"
+}
+
+/// Protocol used to satisfy a request, surfaced in the UI so the data source is explicit.
+enum iDRACProtocol: String, Sendable {
+    case redfish = "Redfish"
+    case wsman = "WS-Man"
+    case racadm = "RACADM"
+    case ipmi = "IPMI"
+    case web = "Web"
+}
+
+actor iDRACService {
+    let profile: ConnectionProfile
+    private let password: String
+    private(set) var redfish: RedfishClient
+    private(set) var wsman: WSManClient
+    private(set) var isConnected = false
+
+    /// Cached service root, used for capability detection.
+    private(set) var root: JSONValue?
+
+    init(profile: ConnectionProfile, password: String) {
+        self.profile = profile
+        self.password = password
+        let baseURL = profile.baseURL ?? URL(string: "https://\(profile.host)")!
+        self.redfish = RedfishClient(
+            baseURL: baseURL,
+            credentials: .init(username: profile.username, password: password),
+            preferSessionAuth: profile.preferSessionAuth
+        )
+        self.wsman = WSManClient(baseURL: baseURL, username: profile.username, password: password)
+    }
+
+    // MARK: - Lifecycle
+
+    func connect() async throws {
+        try await redfish.authenticate()
+        root = try? await redfish.get(iDRACPath.root)
+        isConnected = true
+    }
+
+    func disconnect() async {
+        await redfish.logout()
+        isConnected = false
+    }
+
+    var redfishVersion: String? { root?.string(at: "RedfishVersion") }
+    var product: String? { root?.string(at: "Product") }
+
+    /// Capabilities derived from the real service root (never assumed).
+    func capabilities() -> [String: Bool] {
+        var result: [String: Bool] = [:]
+        if let links = root?.objectValue {
+            for key in ["Systems", "Chassis", "Managers", "SessionService", "EventService",
+                        "TaskService", "UpdateService", "Registries", "Fabrics", "AccountService"] {
+                result[key] = links[key] != nil
+            }
+        }
+        return result
+    }
+
+    // MARK: - Generic access
+
+    func resource(_ path: String, expand: Int? = nil) async throws -> RedfishResource {
+        try await redfish.resource(path, expand: expand)
+    }
+
+    func members(_ path: String, limit: Int = 512) async throws -> [RedfishResource] {
+        try await redfish.members(path, limit: limit)
+    }
+
+    func collection(_ path: String) async throws -> RedfishCollection {
+        try await redfish.collection(path)
+    }
+
+    // MARK: - System
+
+    func system() async throws -> RedfishResource { try await redfish.resource(iDRACPath.system) }
+    func chassis() async throws -> RedfishResource { try await redfish.resource(iDRACPath.chassis) }
+    func manager() async throws -> RedfishResource { try await redfish.resource(iDRACPath.manager) }
+
+    /// Health rollup across system, chassis and manager.
+    func healthRollup() async throws -> (system: HealthState, chassis: HealthState, manager: HealthState) {
+        async let systemResource = system()
+        async let chassisResource = chassis()
+        async let managerResource = manager()
+        let (s, c, m) = try await (systemResource, chassisResource, managerResource)
+        return (s.healthRollup, c.healthRollup, m.health)
+    }
+
+    // MARK: - Sensors
+
+    func thermal() async throws -> RedfishResource { try await redfish.resource(iDRACPath.thermal) }
+    func power() async throws -> RedfishResource { try await redfish.resource(iDRACPath.power) }
+
+    func temperatures() async throws -> [RedfishResource] {
+        try await redfish.members(iDRACPath.temperatures)
+    }
+
+    func fans() async throws -> [RedfishResource] {
+        try await redfish.members(iDRACPath.fans)
+    }
+
+    func voltages() async throws -> [RedfishResource] {
+        try await redfish.members(iDRACPath.voltages)
+    }
+
+    func powerSupplies() async throws -> [RedfishResource] {
+        let power = try await redfish.resource(iDRACPath.power)
+        let paths = power.json["PowerSupplies"]?.arrayValue?.compactMap(\.odataID) ?? []
+        return await redfish.resources(paths).values.sorted { $0.path < $1.path }
+    }
+
+    // MARK: - Hardware
+
+    func processors() async throws -> [RedfishResource] { try await redfish.members(iDRACPath.processors) }
+    func memoryModules() async throws -> [RedfishResource] { try await redfish.members(iDRACPath.memory) }
+    func pcieDevices() async throws -> [RedfishResource] { try await redfish.members(iDRACPath.pcieDevices) }
+    func pcieFunctions() async throws -> [RedfishResource] { try await redfish.members(iDRACPath.pcieFunctions) }
+    func networkAdapters() async throws -> [RedfishResource] { try await redfish.members(iDRACPath.networkAdapters) }
+    func systemEthernet() async throws -> [RedfishResource] { try await redfish.members(iDRACPath.ethernetInterfaces) }
+    func assembly() async throws -> RedfishResource? { try? await redfish.resource(iDRACPath.assembly) }
+
+    // MARK: - Storage
+
+    func storageControllers() async throws -> [RedfishResource] {
+        try await redfish.members(iDRACPath.storage)
+    }
+
+    func storageController(_ path: String) async throws -> RedfishResource {
+        try await redfish.resource(path)
+    }
+
+    func drives(in controllerPath: String) async throws -> [RedfishResource] {
+        let controller = try await redfish.resource(controllerPath)
+        let paths = controller.json["Drives"]?.arrayValue?.compactMap(\.odataID) ?? []
+        return await redfish.resources(paths).values.sorted { $0.path < $1.path }
+    }
+
+    func volumes(in controllerPath: String) async throws -> [RedfishResource] {
+        let controller = try await redfish.resource(controllerPath)
+        guard let volumesPath = controller.json["Volumes"]?.odataID else { return [] }
+        return try await redfish.members(volumesPath)
+    }
+
+    func enclosures() async throws -> [RedfishResource] {
+        let chassis = try await redfish.resource(iDRACPath.chassis)
+        let paths = (chassis.json["Links"]?["Contains"]?.arrayValue ?? [])
+            .compactMap(\.odataID)
+            .filter { $0.contains("Enclosure") }
+        return await redfish.resources(paths).values.sorted { $0.path < $1.path }
+    }
+
+    // MARK: - Logs
+
+    func logService(_ path: String) async throws -> RedfishResource { try await redfish.resource(path) }
+
+    /// Fetches every log entry of a service. iDRAC7 returns the full collection in
+    /// one response, so filtering happens client-side.
+    func logEntries(entriesPath: String, limit: Int = 5000) async throws -> [LogEntry] {
+        let json = try await redfish.get(entriesPath)
+        let members = json["Members"]?.arrayValue ?? []
+        return members.prefix(limit).enumerated().map { index, item in
+            LogEntry(json: item, fallbackID: String(index))
+        }
+    }
+
+    func clearLog(servicePath: String) async throws {
+        let service = try await redfish.resource(servicePath)
+        guard let target = service.action(named: "#LogService.ClearLog")?.target else {
+            throw RackPilotError.unsupported("该日志服务不支持清除操作")
+        }
+        try await redfish.invoke(target, json: [:])
+    }
+
+    // MARK: - Power & control
+
+    func resetSystem(_ resetType: String) async throws {
+        let system = try await redfish.resource(iDRACPath.system)
+        guard let action = system.action(named: "#ComputerSystem.Reset"),
+              let target = action.target else {
+            throw RackPilotError.unsupported("ComputerSystem.Reset")
+        }
+        let allowed = action.allowableValues(for: "ResetType")
+        if !allowed.isEmpty, !allowed.contains(resetType) {
+            throw RackPilotError.unsupported("ResetType=\(resetType)（允许值：\(allowed.joined(separator: ", "))）")
+        }
+        try await redfish.invoke(target, json: ["ResetType": resetType])
+    }
+
+    func setIndicatorLED(_ value: String) async throws {
+        try await redfish.patch(iDRACPath.system, json: ["IndicatorLED": value])
+    }
+
+    func resetManager() async throws {
+        let manager = try await redfish.resource(iDRACPath.manager)
+        guard let target = manager.action(named: "#Manager.Reset")?.target else {
+            throw RackPilotError.unsupported("Manager.Reset")
+        }
+        try await redfish.invoke(target, json: ["ResetType": "GracefulRestart"])
+    }
+
+    // MARK: - BIOS
+
+    func bios() async throws -> RedfishResource { try await redfish.resource(iDRACPath.bios) }
+    func biosSettings() async throws -> RedfishResource { try await redfish.resource(iDRACPath.biosSettings) }
+
+    /// Stages BIOS attribute changes; they apply on the next host reset.
+    func stageBIOSAttributes(_ attributes: [String: Any]) async throws {
+        try await redfish.patch(iDRACPath.biosSettings, json: ["Attributes": attributes])
+    }
+
+    func bootOptions() async throws -> [RedfishResource] { try await redfish.members(iDRACPath.bootOptions) }
+
+    // MARK: - Accounts & security
+
+    func accounts() async throws -> [RedfishResource] { try await redfish.members(iDRACPath.accounts) }
+    func roles() async throws -> [RedfishResource] { try await redfish.members(iDRACPath.roles) }
+    func accountService() async throws -> RedfishResource { try await redfish.resource(iDRACPath.accountService) }
+
+    func createAccount(userName: String, password: String, roleID: String, enabled: Bool) async throws {
+        try await redfish.post(iDRACPath.accounts, json: [
+            "UserName": userName,
+            "Password": password,
+            "RoleId": roleID,
+            "Enabled": enabled,
+        ])
+    }
+
+    func updateAccount(path: String, json: [String: Any]) async throws {
+        try await redfish.patch(path, json: json)
+    }
+
+    func deleteAccount(path: String) async throws {
+        try await redfish.delete(path)
+    }
+
+    func sessions() async throws -> [RedfishResource] { try await redfish.members(iDRACPath.sessions) }
+
+    func deleteSession(path: String) async throws {
+        try await redfish.delete(path)
+    }
+
+    // MARK: - Network & services
+
+    func managerEthernetInterfaces() async throws -> [RedfishResource] {
+        try await redfish.members(iDRACPath.managerEthernet)
+    }
+
+    func networkProtocol() async throws -> RedfishResource {
+        try await redfish.resource(iDRACPath.networkProtocol)
+    }
+
+    func updateNetworkProtocol(_ json: [String: Any]) async throws {
+        try await redfish.patch(iDRACPath.networkProtocol, json: json)
+    }
+
+    func updateManagerEthernet(path: String, json: [String: Any]) async throws {
+        try await redfish.patch(path, json: json)
+    }
+
+    // MARK: - Virtual media
+
+    func virtualMedia() async throws -> [RedfishResource] { try await redfish.members(iDRACPath.virtualMedia) }
+
+    func insertMedia(path: String, imageURI: String, insert: Bool = true, writeProtected: Bool = true) async throws {
+        let resource = try await redfish.resource(path)
+        let name = insert ? "#VirtualMedia.InsertMedia" : "#VirtualMedia.EjectMedia"
+        guard let target = resource.action(named: name)?.target else {
+            throw RackPilotError.unsupported(name)
+        }
+        var payload: [String: Any] = ["Image": imageURI, "Inserted": insert, "WriteProtected": writeProtected]
+        if !insert { payload = ["Image": NSNull()] }
+        try await redfish.invoke(target, json: payload)
+    }
+
+    // MARK: - Firmware & tasks
+
+    func firmwareInventory() async throws -> [RedfishResource] {
+        try await redfish.members(iDRACPath.firmwareInventory)
+    }
+
+    func updateService() async throws -> RedfishResource { try await redfish.resource(iDRACPath.updateService) }
+
+    /// Uploads a firmware image to the iDRAC HTTP push endpoint.
+    func uploadFirmware(data: Data) async throws -> String? {
+        let response = try await redfish.http.request(
+            path: iDRACPath.firmwareInventory,
+            method: "POST",
+            headers: [
+                "Content-Type": "application/octet-stream",
+                "Authorization": "Basic " + Data("\(profile.username):\(password)".utf8).base64EncodedString(),
+            ],
+            body: data
+        )
+        _ = try response.validated()
+        return response.header("Location")
+    }
+
+    func tasks() async throws -> [RedfishResource] { try await redfish.members(iDRACPath.tasks) }
+    func task(_ path: String) async throws -> RedfishResource { try await redfish.resource(path) }
+
+    func deleteTask(path: String) async throws { try await redfish.delete(path) }
+
+    // MARK: - Events & alerts
+
+    func eventService() async throws -> RedfishResource { try await redfish.resource(iDRACPath.eventService) }
+    func eventSubscriptions() async throws -> [RedfishResource] {
+        try await redfish.members(iDRACPath.eventSubscriptions)
+    }
+
+    func submitTestEvent(destination: String, eventType: String = "Alert") async throws {
+        let service = try await redfish.resource(iDRACPath.eventService)
+        guard let target = service.action(named: "#EventService.SubmitTestEvent")?.target else {
+            throw RackPilotError.unsupported("SubmitTestEvent")
+        }
+        try await redfish.invoke(target, json: [
+            "EventType": eventType,
+            "EventId": "RackPilotTestEvent",
+            "EventTimestamp": ISO8601DateFormatter().string(from: Date()),
+            "Severity": "Informational",
+            "Message": "RackPilot 测试事件",
+            "MessageId": "RackPilot.TestEvent",
+            "OriginOfCondition": iDRACPath.system,
+            "Destination": destination,
+        ])
+    }
+
+    // MARK: - System configuration (Dell OEM)
+
+    func exportSystemConfiguration(
+        target: [String: Any],
+        exportFormat: String = "XML",
+        exportUse: String = "Default",
+        includeInExport: String = "Default"
+    ) async throws -> String? {
+        let manager = try await redfish.resource(iDRACPath.manager)
+        guard let action = manager.actions.values.first(where: { $0.name.contains("ExportSystemConfiguration") }),
+              let actionTarget = action.target else {
+            throw RackPilotError.unsupported("ExportSystemConfiguration")
+        }
+        var payload: [String: Any] = [
+            "ExportFormat": exportFormat,
+            "ExportUse": exportUse,
+            "IncludeInExport": includeInExport,
+        ]
+        payload["ShareParameters"] = target
+        let response = try await redfish.post(actionTarget, json: payload)
+        return response.string(at: "JobID") ?? response.string(at: "@odata.id")
+    }
+
+    func importSystemConfiguration(shareParameters: [String: Any], hostPowerState: String = "On") async throws -> String? {
+        let manager = try await redfish.resource(iDRACPath.manager)
+        guard let action = manager.actions.values.first(where: { $0.name.contains("ImportSystemConfiguration") }),
+              let actionTarget = action.target else {
+            throw RackPilotError.unsupported("ImportSystemConfiguration")
+        }
+        let response = try await redfish.post(actionTarget, json: [
+            "ShareParameters": shareParameters,
+            "HostPowerState": hostPowerState,
+            "ShutdownType": "Graceful",
+        ])
+        return response.string(at: "JobID")
+    }
+
+    // MARK: - WS-Man backed features
+
+    func wsmanInstances(_ wsmanClass: WSManClass) async throws -> [WSManInstance] {
+        try await wsman.enumerate(wsmanClass.rawValue)
+    }
+
+    func licenses() async throws -> [WSManInstance] {
+        try await wsman.enumerate(WSManClass.license.rawValue)
+    }
+
+    func installedSoftware() async throws -> [WSManInstance] {
+        try await wsman.enumerate(WSManClass.softwareIdentity.rawValue)
+    }
+}
