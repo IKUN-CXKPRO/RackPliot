@@ -444,6 +444,15 @@ extension ConsoleLaunchController: WKUIDelegate {
                 onViewerCreated?(child)
                 return child
             }
+            // RPViewer renders the video in its own window titled "HTML 5 Viewer" when it
+            // runs in popup mode. That window is the one that actually shows the server,
+            // so it becomes the displayed view instead of being parked off-screen.
+            child.evaluateJavaScript("document.title") { [weak self] title, _ in
+                guard let self, (title as? String) == "HTML 5 Viewer" else { return }
+                self.viewerWebView = child
+                self.onViewerCreated?(child)
+            }
+
             // Cap the parked windows: the viewer occasionally re-opens itself, and
             // without a limit every cycle would leave another window behind.
             guard auxiliaryWindows.count < 4 else {
