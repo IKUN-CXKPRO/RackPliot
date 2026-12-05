@@ -21,6 +21,7 @@ final class LifecycleViewModel: FeatureViewModel {
     @Published var exportUse = "Default"
     @Published var includeInExport = "Default"
     @Published var actionMessage: String?
+    @Published var preview: JSONValue?
 
     func load(service: iDRACService) async {
         await perform {
@@ -53,6 +54,14 @@ final class LifecycleViewModel: FeatureViewModel {
             self.actionMessage = "导出任务已创建：\(job ?? "未知任务")"
         }
         if !ok { actionMessage = nil }
+    }
+
+    func previewImport(service: iDRACService) async {
+        let ok = await performAction {
+            let result = try await service.previewSystemConfigurationImport(shareParameters: self.shareParameters)
+            self.preview = result
+        }
+        actionMessage = ok ? "已获取导入预览（未应用任何更改）。" : nil
     }
 
     func importConfiguration(service: iDRACService) async {
@@ -117,7 +126,15 @@ struct LifecycleView: View {
                         }
                         HStack {
                             Button("导出配置") { pendingOperation = "export" }
+                            Button("导入预览") {
+                                Task { await model.previewImport(service: environment.service!) }
+                            }
                             Button("导入配置", role: .destructive) { pendingOperation = "import" }
+                        }
+                        if let preview = model.preview {
+                            SectionCard(title: "导入预览", systemImage: "doc.text.magnifyingglass") {
+                                JSONDetailList(json: preview)
+                            }
                         }
                         Text("导出/导入会在设备上创建配置任务，可能重启主机。密码仅用于本次请求，不会保存。")
                             .font(.caption)
