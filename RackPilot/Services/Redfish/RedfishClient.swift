@@ -22,6 +22,19 @@ actor RedfishClient {
     private var sessionLocation: String?
     private(set) var serviceRoot: JSONValue?
 
+    /// In-flight re-authentication, shared by all concurrent callers.
+    ///
+    /// Without this, every request that hits a 401 at the same moment would create
+    /// its own session. iDRAC7 allows only 8 sessions, so a refresh storm exhausted
+    /// the device and produced `RAC0218: maximum number of user sessions reached`.
+    private var reauthTask: Task<Void, Error>?
+
+    /// Remaining re-authentication attempts for the current request chain.
+    ///
+    /// Reset on every top-level call so a permanently failing credential cannot
+    /// spin forever, but a long-lived connection can still recover later.
+    private var reauthBudget = 2
+
     init(baseURL: URL, credentials: Credentials, preferSessionAuth: Bool = true, timeout: TimeInterval = 30) {
         self.http = HTTPClient(baseURL: baseURL, timeout: timeout)
         self.credentials = credentials
@@ -72,16 +85,13 @@ actor RedfishClient {
     }
 
     func logout() async {
-        if let location = sessionLocation {
-            _ = try? await send(path: Self.normalize(location), method: "DELETE", body: nil, allowReauth: false)
-        }
-        sessionToken = nil
-        sessionLocation = nil
+        await releaseSessionQuietly()
     }
 
     // MARK: - Verbs
 
     func get(_ path: String, expand: Int? = nil) async throws -> JSONValue {
+        beginRequest()
         var query: [URLQueryItem] = []
         if let expand { query.append(URLQueryItem(name: "$expand", value: ".($levels=\(expand))")) }
         return try await get(path, query: query)
@@ -89,12 +99,14 @@ actor RedfishClient {
 
     /// GET with explicit OData query parameters (`$top`, `$skip`, `$filter`, ...).
     func get(_ path: String, query: [URLQueryItem]) async throws -> JSONValue {
+        beginRequest()
         let response = try await send(path: Self.normalize(path), method: "GET", body: nil, query: query)
         return try decode(response)
     }
 
     func resource(_ path: String, expand: Int? = nil) async throws -> RedfishResource {
-        RedfishResource(path: Self.normalize(path), json: try await get(path, expand: expand))
+        beginRequest()
+        return RedfishResource(path: Self.normalize(path), json: try await get(path, expand: expand))
     }
 
     func collection(_ path: String) async throws -> RedfishCollection {
@@ -131,6 +143,7 @@ actor RedfishClient {
 
     @discardableResult
     func post(_ path: String, json: [String: Any]) async throws -> JSONValue {
+        beginRequest()
         let body = try JSONSerialization.data(withJSONObject: json)
         let response = try await send(path: Self.normalize(path), method: "POST", body: body)
         return (try? decode(response)) ?? .null
@@ -138,6 +151,7 @@ actor RedfishClient {
 
     @discardableResult
     func patch(_ path: String, json: [String: Any]) async throws -> JSONValue {
+        beginRequest()
         let body = try JSONSerialization.data(withJSONObject: json)
         let response = try await send(path: Self.normalize(path), method: "PATCH", body: body)
         return (try? decode(response)) ?? .null
@@ -145,6 +159,7 @@ actor RedfishClient {
 
     @discardableResult
     func delete(_ path: String) async throws -> JSONValue {
+        beginRequest()
         let response = try await send(path: Self.normalize(path), method: "DELETE", body: nil)
         return (try? decode(response)) ?? .null
     }
@@ -205,10 +220,43 @@ actor RedfishClient {
         return response
     }
 
+    /// Re-authenticates after a 401.
+    ///
+    /// The previous session is deleted *before* a new one is created; skipping that
+    /// step leaks one session slot per 401 until the device refuses all logins.
     private func reauthenticate() async throws {
-        sessionToken = nil
+        if let existing = reauthTask {
+            return try await existing.value
+        }
+        guard reauthBudget > 0 else {
+            throw RackPilotError.unauthorized
+        }
+        reauthBudget -= 1
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.releaseSessionQuietly()
+            try await self.authenticate()
+        }
+        reauthTask = task
+        defer { reauthTask = nil }
+        try await task.value
+    }
+
+    /// Deletes the current session without triggering re-authentication.
+    private func releaseSessionQuietly() async {
+        guard let location = sessionLocation else {
+            sessionToken = nil
+            return
+        }
         sessionLocation = nil
-        try await authenticate()
+        sessionToken = nil
+        _ = try? await send(path: Self.normalize(location), method: "DELETE", body: nil, allowReauth: false)
+    }
+
+    /// Restores the re-authentication budget. Called at the start of each top-level request.
+    private func beginRequest() {
+        reauthBudget = 2
     }
 
     private func decode(_ response: HTTPResponse) throws -> JSONValue {
