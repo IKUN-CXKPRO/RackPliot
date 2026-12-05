@@ -30,6 +30,15 @@ final class FirmwareViewModel: FeatureViewModel {
         }
     }
 
+    /// Installs an already uploaded image or rolls back, using the Dell OEM action.
+    func install(installUpon: String, imageURI: String?, service: iDRACService) async {
+        let ok = await performAction {
+            let job = try await service.installFirmware(installUpon: installUpon, imageURI: imageURI)
+            self.actionMessage = "安装任务已创建：\(job ?? "未知任务")"
+        }
+        if !ok { actionMessage = nil }
+    }
+
     func upload(fileURL: URL, service: iDRACService) async {
         let ok = await performAction {
             let data = try Data(contentsOf: fileURL)
@@ -46,6 +55,9 @@ struct FirmwareView: View {
     @State private var showFilePicker = false
     @State private var pendingFile: URL?
     @State private var showConfirm = false
+    @State private var installUpon = "Now"
+    @State private var installURI = ""
+    @State private var showInstallConfirm = false
 
     var body: some View {
         FeatureScaffold(
@@ -62,6 +74,11 @@ struct FirmwareView: View {
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 200)
                     Button("选择固件镜像…") { showFilePicker = true }
+                    Picker("生效时机", selection: $installUpon) {
+                        ForEach(["Now", "NowAndReboot", "NextReboot"], id: \.self) { Text($0).tag($0) }
+                    }
+                    .frame(width: 170)
+                    Button("安装/回滚…") { showInstallConfirm = true }
                 }
             )
         ) {
@@ -106,6 +123,28 @@ struct FirmwareView: View {
                 pendingFile = url
                 showConfirm = true
             }
+        }
+        .sheet(isPresented: $showInstallConfirm) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("安装或回滚固件").font(.headline)
+                TextField("镜像 URI（留空表示使用设备上已上传的镜像）", text: $installURI)
+                    .textFieldStyle(.roundedBorder)
+                Text("生效时机：\(installUpon)。固件安装可能导致设备重启，请确认已获得授权。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Spacer()
+                    Button("取消") { showInstallConfirm = false }
+                    Button("提交", role: .destructive) {
+                        showInstallConfirm = false
+                        let uri = installURI.isEmpty ? nil : installURI
+                        Task { await model.install(installUpon: installUpon, imageURI: uri, service: environment.service!) }
+                    }
+                    .keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(20)
+            .frame(width: 480)
         }
         .sheet(isPresented: $showConfirm) {
             DestructiveConfirmation(
