@@ -39,6 +39,8 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
     /// Viewer web view created for `window.open`, which keeps the opener relationship
     /// the page depends on.
     private var viewerWebView: WKWebView?
+    private var probeUser: String { config.user }
+    private var probePassword: String { config.password }
     private var viewerWindow: NSWindow?
 
     // Values resolved from the authenticated session.
@@ -110,10 +112,20 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
             });
             return socket;
           };
+          window.WebSocket.__rackpilotPatched = true;
           window.WebSocket.prototype = NativeWS.prototype;
           window.WebSocket.CONNECTING = 0; window.WebSocket.OPEN = 1;
           window.WebSocket.CLOSING = 2; window.WebSocket.CLOSED = 3;
+          const nativeAlert = window.alert;
+          window.alert = function (m) { post('ALERT: ' + m); return nativeAlert ? nativeAlert.apply(window, arguments) : undefined; };
+          const nativeErr = console.error;
+          console.error = function () { post('console.error: ' + Array.prototype.slice.call(arguments).join(' ')); return nativeErr ? nativeErr.apply(console, arguments) : undefined; };
+          const nativeWarn = console.warn;
+          console.warn = function () { post('console.warn: ' + Array.prototype.slice.call(arguments).join(' ')); return nativeWarn ? nativeWarn.apply(console, arguments) : undefined; };
           window.addEventListener('error', (e) => post('JS error: ' + e.message));
+          post('rpViewerPath=' + (typeof RP_VIEWER_SCRIPT_PATH !== 'undefined' ? String(RP_VIEWER_SCRIPT_PATH) : 'undefined'));
+          post('hasWebSocket=' + ('WebSocket' in window));
+          post('canvasLookup=' + (document.getElementById('kvmCanvas') ? 'found' : 'missing'));
           window.addEventListener('unhandledrejection', (e) => post('Promise reject: ' + e.reason));
           post('tap installed');
         })();
@@ -233,10 +245,9 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
             finish("bad-url")
             return
         }
-        log("=== open viewer via window.open: \(url.absoluteString) ===")
-        // The viewer reads window.opener.top.localeObj and friends; navigating the same
-        // web view leaves opener null and the page throws before opening its WebSocket.
-        let escaped = url.absoluteString.replacingOccurrences(of: "\\", with: "\\\\")
+        log("=== open viewer via window.open ===")
+        let escaped = url.absoluteString
+            .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "'", with: "\\'")
         webView.evaluateJavaScript("window.open('\(escaped)', '_blank', 'width=1024,height=768');") { [weak self] _, error in
             if let error { self?.log("open error: \(error.localizedDescription)") }
@@ -261,55 +272,79 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
             resolveAndLoadViewer()
             return
         }
-        // On the viewer page: dump what the page produced.
-        inspectViewer()
+        // On the viewer page: start it first, then inspect.
+        startViewerAndInspect()
+    }
+
+    /// Drives the viewer the way its own login form does.
+    ///
+    /// `launchKVM(user, pass, port, ip)` is the only entry point that configures
+    /// `RPViewer` and opens the WebSocket. The page stops at an idle canvas until it is
+    /// called, which is exactly the "page renders but no picture" symptom.
+    private func startViewerAndInspect() {
+        let target = viewerWebView ?? webView
+        let user = probeUser.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
+        let pass = probePassword.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
+        let script = """
+        (function () {
+          var userArg = '\(user)', passArg = '\(pass)', portArg = \(kvmPort), ipArg = '\(config.host)';
+          var out = { hasLaunchKVM: typeof launchKVM, hasViewer: typeof htmlViewer };
+          try {
+            launchKVM(userArg, passArg, String(portArg), ipArg);
+            out.called = true;
+          } catch (e) {
+            out.error = String(e);
+          }
+          return JSON.stringify(out);
+        })();
+        """
+        target.evaluateJavaScript(script) { [weak self] result, error in
+            guard let self else { return }
+            if let error {
+                self.log("launchKVM error: \(error.localizedDescription)")
+            } else {
+                self.log("launchKVM result: \(result ?? "(nil)")")
+            }
+            // Give the socket time to open and the first frame to arrive.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+                self.inspectViewer()
+            }
+        }
     }
 
     private func inspectViewer() {
         let target = viewerWebView ?? webView
         let script = """
         (function () {
+          var buttons = [];
+          var nodes = document.querySelectorAll('button,a,div[onclick],span[onclick],img[onclick],td[onclick]');
+          for (var i = 0; i < nodes.length; i++) {
+            var n = nodes[i];
+            var text = (n.innerText || n.value || n.title || n.alt || '').trim();
+            var onclick = (n.getAttribute('onclick') || '').slice(0, 60);
+            var id = n.id || '';
+            if (text || onclick) {
+              buttons.push({ id: id, text: text.slice(0, 30), onclick: onclick });
+            }
+          }
           return JSON.stringify({
-          href: window.location.href,
-          title: document.title,
-          bodyLength: document.body ? document.body.innerHTML.length : 0,
-          canvases: Array.from(document.querySelectorAll('canvas')).map(c => ({ w: c.width, h: c.height })),
-          sockets: window.__probeSockets || [],
-          text: (document.body ? document.body.innerText : '').slice(0, 400)
+            buttons: buttons.slice(0, 40),
+            canvas: (function () {
+              var c = document.getElementById('kvmCanvas');
+              return c ? { w: c.width, h: c.height } : null;
+            })(),
+            htmlViewerKeys: (window.htmlViewer && typeof window.htmlViewer === 'object')
+              ? Object.keys(window.htmlViewer).slice(0, 30) : null,
+            sockets: window.__probeSockets || []
           });
         })();
         """
-        target.evaluateJavaScript("""
-        (function () {
-          const x = new XMLHttpRequest();
-          x.open('GET', '/js/ViewerJS/viewer/websockethandler.js', false);
-          x.send(null);
-          return x.status === 200 ? x.responseText : 'HTTP-' + x.status;
-        })();
-        """) { [weak self] js, err in
-            guard let self else { return }
-            if let js = js as? String {
-                let out = ProcessInfo.processInfo.environment["PROBE_JS"] ?? "/tmp/websockethandler.js"
-                try? js.write(toFile: out, atomically: true, encoding: .utf8)
-                self.log("socket handler written: \(js.count) chars -> \(out)")
-            }
-        }
-        target.evaluateJavaScript("document.documentElement.outerHTML") { [weak self] html, err in
-            guard let self else { return }
-            if let html = html as? String {
-                let out = ProcessInfo.processInfo.environment["PROBE_OUT"] ?? "/tmp/viewer_dump.html"
-                try? html.write(toFile: out, atomically: true, encoding: .utf8)
-                self.log("viewer HTML written: \(html.count) chars -> \(out)")
-            } else if let err {
-                self.log("html dump error: \(err.localizedDescription)")
-            }
-        }
         target.evaluateJavaScript(script) { [weak self] result, error in
             guard let self else { return }
             if let error {
                 self.log("inspect error: \(error.localizedDescription)")
             } else {
-                self.log("viewer state: \(result ?? "(nil)")")
+                self.log("controls: \(result ?? "(nil)")")
             }
             self.finish("viewer-inspected")
         }
@@ -339,6 +374,9 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
         // Returning a real web view preserves window.opener; returning nil would make
         // the page load in the same view with no opener and crash immediately.
         log("popup: configuration received")
+        // Registering the same handler name twice raises an NSException, and the popup
+        // configuration may already carry one inherited from the parent.
+        configuration.userContentController.removeScriptMessageHandler(forName: "viewerprobe")
         configuration.userContentController.add(self, name: "viewerprobe")
         configuration.userContentController.addUserScript(
             WKUserScript(source: Self.tapScript, injectionTime: .atDocumentStart, forMainFrameOnly: false)
