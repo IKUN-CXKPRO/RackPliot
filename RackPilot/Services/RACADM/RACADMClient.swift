@@ -153,6 +153,10 @@ actor RACADMClient {
                 currentType = line
                     .replacingOccurrences(of: "Sensor Type :", with: "")
                     .trimmingCharacters(in: .whitespaces)
+                // Only the TEMPERATURE section emits `[Key = ...]` lines. Without
+                // resetting here every sensor in later sections would inherit the
+                // last temperature key, which was observed on real output.
+                currentKey = ""
                 continue
             }
             if line.hasPrefix("[Key = ") {
