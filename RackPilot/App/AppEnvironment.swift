@@ -22,6 +22,8 @@ final class AppEnvironment: ObservableObject {
     @Published var serverSummary: ServerSummary?
     /// In-memory only; never persisted or logged. Used for the console web login.
     @Published var sessionPassword: String?
+    /// One-line summary of the reserved channels, shown after connecting.
+    @Published var channelStatus: String?
 
     private let store: ConnectionStore
     private let trustStore: CertificateTrustStore
@@ -89,6 +91,8 @@ final class AppEnvironment: ObservableObject {
             upsert(updated, password: profile.rememberPassword ? password : nil)
             store.lastProfileID = profile.id
             serverSummary = await ServerSummary.load(from: service)
+            // Reserve the channels the app needs while slots are still free.
+            channelStatus = await service.reserveChannels()
         } catch let error as RackPilotError {
             if case let .certificateRejected(fingerprint) = error, let fingerprint {
                 state = .awaitingCertificateApproval(fingerprint)
@@ -106,6 +110,7 @@ final class AppEnvironment: ObservableObject {
         if let service { await service.disconnect() }
         service = nil
         sessionPassword = nil
+        channelStatus = nil
         state = .disconnected
         connectedAt = nil
         serverSummary = nil

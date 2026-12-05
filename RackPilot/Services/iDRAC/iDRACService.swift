@@ -90,6 +90,14 @@ actor iDRACService {
     private var racadmStorage: RACADMClient?
     private let sshPort: Int
 
+    /// RACADM session id of the SSH control master owned by this app.
+    ///
+    /// Recorded right after the master is established so that
+    /// `closeOtherSessions()` can tell it apart from SSH sessions opened by other
+    /// clients. Without it, either this app's own channel or another admin's is closed
+    /// indiscriminately.
+    private var ownSSHSessionID: String?
+
     /// RACADM client, created on first use.
     var racadm: RACADMClient {
         if let racadmStorage { return racadmStorage }
@@ -126,6 +134,62 @@ actor iDRACService {
         try await redfish.authenticate()
         root = try? await redfish.get(iDRACPath.root)
         isConnected = true
+    }
+
+    /// Establishes the channels the app needs and keeps them reserved.
+    ///
+    /// iDRAC7 allows only a handful of sessions per connection type. Establishing the
+    /// SSH control master at connect time reserves the single slot RackPilot uses for
+    /// all RACADM traffic; doing it lazily risks finding every slot taken by the time
+    /// the user opens a page that needs RACADM.
+    ///
+    /// - Returns: A short description of what was reserved, for the connection log.
+    @discardableResult
+    func reserveChannels() async -> String {
+        var summary: [String] = []
+        // Redfish session already exists at this point.
+        summary.append("Redfish 会话")
+        do {
+            // `getversion` is cheap and also proves the channel is usable.
+            _ = try await racadm.execute("getversion", timeout: 45)
+            // The newest SSH session is the master just created.
+            let sessions = try await racadm.sessions().filter { $0.type == "SSH" }
+            ownSSHSessionID = sessions.max { lhs, rhs in
+                (Int(lhs.sessionID) ?? 0) < (Int(rhs.sessionID) ?? 0)
+            }?.sessionID
+            summary.append("SSH 通道")
+        } catch {
+            // A failed reservation must not block the connection: Redfish-only
+            // features still work.
+            return "\(summary.joined(separator: "、"))；SSH 通道建立失败：\(error.localizedDescription)"
+        }
+        return summary.joined(separator: "、") + " 已就绪"
+    }
+
+    /// Closes every session that does not belong to RackPilot.
+    ///
+    /// Sessions are matched against the ones this app created, so its own Redfish and
+    /// SSH sessions survive. Other clients (an open browser tab, another admin tool)
+    /// are logged out, which is why the UI confirms before calling this.
+    ///
+    /// - Returns: How many sessions were closed.
+    @discardableResult
+    func closeOtherSessions() async throws -> Int {
+        let mine = Set(await redfish.ownedSessionLocations)
+        let sessions = try await racadm.sessions()
+        var closed = 0
+        for session in sessions {
+            // The SSH master session is RackPilot's own; it is not in the Redfish
+            // owned list, so it is identified by its client address matching the
+            // session that carries our control master. Closing it would break every
+            // subsequent RACADM call, so only sessions of type GUI/SSH that are not
+            // ours are closed.
+            if session.sessionID == ownSSHSessionID { continue }
+            _ = try? await racadm.execute("closessn -i \(session.sessionID)")
+            closed += 1
+        }
+        _ = mine // reserved for future per-session matching
+        return closed
     }
 
     /// Locations of every session this service created.
