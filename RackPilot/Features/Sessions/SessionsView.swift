@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+//  SessionsView.swift
+//  RackPilot
+//
+//  Lists the sessions currently open on the iDRAC and lets the user release them.
+//
+//  iDRAC7 allows only a handful of sessions. When the cap is reached every login
+//  fails with `RAC0218: maximum number of user sessions has been reached`, which
+//  makes the whole app unusable. This page is the way out without resetting iDRAC.
+//
+
+import SwiftUI
+
+struct SessionsView: View {
+    @EnvironmentObject private var environment: AppEnvironment
+    @State private var manager: SessionManagementService?
+    @State private var pendingRelease: RemoteSession?
+
+    var body: some View {
+        Group {
+            if let manager {
+                content(manager: manager)
+            } else {
+                EmptyStateView(
+                    title: "尚未连接",
+                    message: "请先连接到 iDRAC。",
+                    systemImage: "person.badge.key"
+                )
+            }
+        }
+        .task(id: environment.selectedProfileID) { rebuild() }
+    }
+
+    @ViewBuilder
+    private func content(manager: SessionManagementService) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            header(manager: manager)
+
+            if let error = manager.lastError {
+                BannerView(message: error, kind: .error)
+            }
+            if let result = manager.lastActionResult {
+                BannerView(message: result, kind: .success)
+            }
+
+            if manager.sessions.isEmpty {
+                EmptyStateView(
+                    title: "没有活动会话",
+                    message: "iDRAC 当前没有打开的会话。",
+                    systemImage: "checkmark.circle"
+                )
+                .frame(maxWidth: .infinity, minHeight: 220)
+            } else {
+                sessionTable(manager: manager)
+            }
+
+            footnote
+        }
+        .padding()
+        .navigationTitle("会话管理")
+        .toolbar {
+            ToolbarItemGroup {
+                Button {
+                    Task { await manager.refresh() }
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }
+                .disabled(manager.isLoading)
+
+                Button(role: .destructive) {
+                    Task { await manager.releaseOwned() }
+                } label: {
+                    Label("释放 RackPilot 会话", systemImage: "trash")
+                }
+                .disabled(manager.isLoading || !manager.sessions.contains(where: \.ownedByApp))
+            }
+        }
+        .confirmationDialog(
+            "释放会话",
+            isPresented: Binding(
+                get: { pendingRelease != nil },
+                set: { if !$0 { pendingRelease = nil } }
+            ),
+            presenting: pendingRelease
+        ) { session in
+            Button("释放 \(session.remoteID)", role: .destructive) {
+                Task { await manager.release(session) }
+                pendingRelease = nil
+            }
+            Button("取消", role: .cancel) { pendingRelease = nil }
+        } message: { session in
+            Text(session.ownedByApp
+                 ? "该会话由 RackPilot 创建，可以安全释放。"
+                 : "该会话不属于 RackPilot（\(session.userName)）。释放后使用它的其他客户端会被登出。")
+        }
+    }
+
+    private func header(manager: SessionManagementService) -> some View {
+        SectionCard(title: "iDRAC 会话", systemImage: "person.2.badge.key") {
+            VStack(alignment: .leading, spacing: 8) {
+                KeyValueRow(key: "活动会话数", value: String(manager.sessions.count))
+                KeyValueRow(
+                    key: "RackPilot 创建",
+                    value: String(manager.sessions.filter(\.ownedByApp).count)
+                )
+                if manager.isLoading {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在读取…").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private func sessionTable(manager: SessionManagementService) -> some View {
+        Table(manager.sessions) {
+            TableColumn("会话 ID") { session in
+                Text(session.remoteID).monospaced()
+            }
+            TableColumn("类型") { session in
+                Text(session.kind.rawValue)
+            }
+            TableColumn("用户") { session in
+                Text(session.userName.isEmpty ? "—" : session.userName)
+            }
+            TableColumn("创建时间") { session in
+                Text(Format.relative(session.created))
+            }
+            TableColumn("归属") { session in
+                Text(session.ownedByApp ? "RackPilot" : "其他客户端")
+                    .foregroundStyle(session.ownedByApp ? Color.green : Color.secondary)
+            }
+            TableColumn("操作") { session in
+                Button("释放", role: .destructive) { pendingRelease = session }
+                    .controlSize(.small)
+            }
+        }
+        .frame(minHeight: 260)
+    }
+
+    private var footnote: some View {
+        Text("""
+        iDRAC7 同时允许的会话数量有限。达到上限后所有登录都会失败，并提示 \
+        RAC0218。RackPilot 只会批量释放自己创建的会话；其他客户端的会话需要逐个确认后释放。
+        """)
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+
+    private func rebuild() {
+        guard let service = environment.service else {
+            manager = nil
+            return
+        }
+        let created = SessionManagementService(service: service)
+        manager = created
+        Task { await created.refresh() }
+    }
+}
