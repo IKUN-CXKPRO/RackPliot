@@ -133,3 +133,5 @@ Tests
 Research
 .workbuddy
 docs
+# Local agent instructions (case-sensitive)
+AGENTS.md
