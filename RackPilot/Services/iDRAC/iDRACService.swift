@@ -224,6 +224,20 @@ actor iDRACService {
         isConnected = false
     }
 
+    /// Total member count of several collections, read from `Members@odata.count`.
+    ///
+    /// Counting a collection by fetching its members costs one request per member;
+    /// the count attribute arrives with the collection itself.
+    func memberCount(of paths: [String]) async -> Int {
+        var total = 0
+        for path in paths {
+            if let collection = try? await redfish.collection(path) {
+                total += collection.count
+            }
+        }
+        return total
+    }
+
     // MARK: - RACADM backed capabilities
 
     /// Temperature sensors with thresholds, from `racadm getsensorinfo`.

@@ -46,16 +46,24 @@ final class DashboardViewModel: FeatureViewModel {
 
             let controllers = (try? await service.storageControllers()) ?? []
             self.storageControllers = controllers
-            var drives = 0
-            var volumes = 0
-            for controller in controllers {
-                drives += (try? await service.drives(in: controller.path).count) ?? 0
-                volumes += (try? await service.volumes(in: controller.path).count) ?? 0
-            }
-            self.driveCount = drives
-            self.volumeCount = volumes
+            // Counts come from `Members@odata.count`; fetching every drive and volume
+            // body just to count them cost 21+ requests on this server.
+            async let driveCountTask = service.memberCount(
+                of: controllers.map { $0.path + "/Drives" }
+            )
+            async let volumeCountTask = service.memberCount(
+                of: controllers.map { $0.path + "/Volumes" }
+            )
+            self.driveCount = await driveCountTask
+            self.volumeCount = await volumeCountTask
 
-            let entries = (try? await service.logEntries(entriesPath: iDRACPath.selEntries, limit: 400)) ?? []
+            // The overview only shows a dozen entries. Reading 400 of them meant eight
+            // sequential pages at ~0.5 s each, which is what made the overview slow.
+            let entries = (try? await service.logEntries(
+                entriesPath: iDRACPath.selEntries,
+                limit: 12,
+                pageSize: 50
+            )) ?? []
             self.recentEvents = entries
                 .sorted { ($0.created ?? .distantPast) > ($1.created ?? .distantPast) }
                 .prefix(12)
