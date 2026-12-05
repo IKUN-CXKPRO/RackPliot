@@ -62,6 +62,14 @@ enum Format {
         return raw
     }
 
+    /// Short relative description such as "3 分钟前".
+    static func relative(_ value: Date?) -> String {
+        guard let value else { return "—" }
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .short
+        return formatter.localizedString(for: value, relativeTo: Date())
+    }
+
     static func duration(seconds: Int?) -> String {
         guard let seconds else { return "—" }
         let formatter = DateComponentsFormatter()

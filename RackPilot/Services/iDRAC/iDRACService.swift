@@ -106,6 +106,14 @@ actor iDRACService {
         isConnected = true
     }
 
+    /// Locations of every session this service created.
+    ///
+    /// Used by session management so RackPilot only bulk-releases its own sessions
+    /// and never closes a session another client is using.
+    var ownedSessionLocations: [String] {
+        get async { await redfish.ownedSessionLocations }
+    }
+
     func disconnect() async {
         await redfish.logout()
         isConnected = false

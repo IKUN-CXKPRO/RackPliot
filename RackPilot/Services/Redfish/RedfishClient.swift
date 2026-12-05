@@ -29,6 +29,12 @@ actor RedfishClient {
     /// the device and produced `RAC0218: maximum number of user sessions reached`.
     private var reauthTask: Task<Void, Error>?
 
+    /// Locations of sessions created by this client and not yet released.
+    private var ownedLocations: Set<String> = []
+
+    /// Locations of sessions this client currently owns.
+    var ownedSessionLocations: [String] { ownedLocations.sorted() }
+
     /// Remaining re-authentication attempts for the current request chain.
     ///
     /// Reset on every top-level call so a permanently failing credential cannot
@@ -82,6 +88,9 @@ actor RedfishClient {
         }
         sessionToken = token
         sessionLocation = response.header("Location")
+        if let location = sessionLocation {
+            ownedLocations.insert(Self.normalize(location))
+        }
     }
 
     func logout() async {
@@ -249,9 +258,11 @@ actor RedfishClient {
             sessionToken = nil
             return
         }
+        let normalized = Self.normalize(location)
         sessionLocation = nil
         sessionToken = nil
-        _ = try? await send(path: Self.normalize(location), method: "DELETE", body: nil, allowReauth: false)
+        _ = try? await send(path: normalized, method: "DELETE", body: nil, allowReauth: false)
+        ownedLocations.remove(normalized)
     }
 
     /// Restores the re-authentication budget. Called at the start of each top-level request.
