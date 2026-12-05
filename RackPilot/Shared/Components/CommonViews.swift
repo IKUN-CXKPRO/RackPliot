@@ -98,6 +98,47 @@ struct JSONDetailList: View {
 
 // MARK: - Cards & sections
 
+/// Inline status banner used for action results and errors.
+struct BannerView: View {
+    enum Kind {
+        case info
+        case success
+        case error
+
+        var systemImage: String {
+            switch self {
+            case .info: return "info.circle"
+            case .success: return "checkmark.circle"
+            case .error: return "exclamationmark.triangle"
+            }
+        }
+
+        var tint: Color {
+            switch self {
+            case .info: return .accentColor
+            case .success: return .green
+            case .error: return .red
+            }
+        }
+    }
+
+    var message: String
+    var kind: Kind = .info
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: kind.systemImage)
+                .foregroundStyle(kind.tint)
+            Text(message)
+                .font(.callout)
+                .textSelection(.enabled)
+            Spacer(minLength: 0)
+        }
+        .padding(10)
+        .background(kind.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
 struct SectionCard<Content: View>: View {
     var title: String
     var systemImage: String?
