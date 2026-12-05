@@ -43,6 +43,14 @@ final class ConsoleLaunchController: NSObject {
     /// Viewer popup, handed to the UI once WebKit creates it.
     private(set) var viewerWebView: WKWebView?
 
+    /// Auxiliary windows the viewer opens.
+    ///
+    /// After starting, the viewer opens `https://<host>:<kvmPort>/index.html` to confirm
+    /// the remote-presence certificate. That window must load (the confirmation is the
+    /// load itself) but must not replace the console, so it is parked in its own
+    /// off-screen window.
+    private var auxiliaryWindows: [NSWindow] = []
+
     /// Called when the viewer web view exists and can be displayed.
     var onViewerCreated: ((WKWebView) -> Void)?
     /// Called whenever the phase changes.
@@ -87,6 +95,10 @@ final class ConsoleLaunchController: NSObject {
 
     /// Ends the console session.
     func release() {
+        for window in auxiliaryWindows {
+            window.orderOut(nil)
+        }
+        auxiliaryWindows.removeAll()
         viewerWebView?.evaluateJavaScript("try { closeMe(); } catch (e) {}") { _, _ in }
         viewerWebView?.stopLoading()
         viewerWebView?.removeFromSuperview()
@@ -341,8 +353,29 @@ extension ConsoleLaunchController: WKUIDelegate {
             let child = WKWebView(frame: webView.bounds, configuration: configuration)
             child.navigationDelegate = self
             child.uiDelegate = self
-            viewerWebView = child
-            onViewerCreated?(child)
+            if viewerWebView == nil {
+                viewerWebView = child
+                onViewerCreated?(child)
+                return child
+            }
+            // Cap the parked windows: the viewer occasionally re-opens itself, and
+            // without a limit every cycle would leave another window behind.
+            guard auxiliaryWindows.count < 4 else {
+                child.loadHTMLString("<html></html>", baseURL: nil)
+                return child
+            }
+            // Secondary window (the remote-presence certificate notice). WebKit only
+            // loads a popup that is attached to a window, so give it a tiny off-screen
+            // one and keep it out of the user's way.
+            let auxWindow = NSWindow(
+                contentRect: NSRect(x: -2000, y: -2000, width: 1, height: 1),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            auxWindow.contentView = child
+            auxWindow.orderFront(nil)
+            auxiliaryWindows.append(auxWindow)
             return child
         }
     }
