@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+//  RedfishClient.swift
+//  RackPilot
+//
+//  Redfish transport + session lifecycle. All iDRAC7 Redfish traffic goes through
+//  this type; higher level services never build URLs or headers themselves.
+//
+
+import Foundation
+
+actor RedfishClient {
+    struct Credentials: Sendable {
+        var username: String
+        var password: String
+    }
+
+    let http: HTTPClient
+    private(set) var credentials: Credentials
+    private var preferSessionAuth: Bool
+    private var sessionToken: String?
+    private var sessionLocation: String?
+    private(set) var serviceRoot: JSONValue?
+
+    init(baseURL: URL, credentials: Credentials, preferSessionAuth: Bool = true, timeout: TimeInterval = 30) {
+        self.http = HTTPClient(baseURL: baseURL, timeout: timeout)
+        self.credentials = credentials
+        self.preferSessionAuth = preferSessionAuth
+    }
+
+    var isAuthenticated: Bool { sessionToken != nil || !credentials.username.isEmpty }
+
+    // MARK: - Session lifecycle
+
+    /// Authenticates. Tries a Redfish session first, then falls back to HTTP Basic,
+    /// because iDRAC7 firmware revisions differ in session support.
+    func authenticate() async throws {
+        if preferSessionAuth {
+            do {
+                try await createSession()
+                serviceRoot = try? await get("/redfish/v1/")
+                return
+            } catch let error as RackPilotError where error.requiresReauthentication {
+                throw error
+            } catch {
+                sessionToken = nil
+                sessionLocation = nil
+            }
+        }
+        // Basic auth probe.
+        let response = try await send(path: "/redfish/v1/", method: "GET", body: nil, allowReauth: false)
+        serviceRoot = try decode(response)
+    }
+
+    private func createSession() async throws {
+        let payload: [String: Any] = [
+            "UserName": credentials.username,
+            "Password": credentials.password,
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let response = try await send(
+            path: "/redfish/v1/SessionService/Sessions",
+            method: "POST",
+            body: body,
+            allowReauth: false
+        )
+        guard let token = response.header("X-Auth-Token") else {
+            throw RackPilotError.protocolFailure("会话创建成功但未返回 X-Auth-Token")
+        }
+        sessionToken = token
+        sessionLocation = response.header("Location")
+    }
+
+    func logout() async {
+        if let location = sessionLocation {
+            _ = try? await send(path: Self.normalize(location), method: "DELETE", body: nil, allowReauth: false)
+        }
+        sessionToken = nil
+        sessionLocation = nil
+    }
+
+    // MARK: - Verbs
+
+    func get(_ path: String, expand: Int? = nil) async throws -> JSONValue {
+        var query: [URLQueryItem] = []
+        if let expand { query.append(URLQueryItem(name: "$expand", value: ".($levels=\(expand))")) }
+        let response = try await send(path: Self.normalize(path), method: "GET", body: nil, query: query)
+        return try decode(response)
+    }
+
+    func resource(_ path: String, expand: Int? = nil) async throws -> RedfishResource {
+        RedfishResource(path: Self.normalize(path), json: try await get(path, expand: expand))
+    }
+
+    func collection(_ path: String) async throws -> RedfishCollection {
+        RedfishCollection(path: Self.normalize(path), json: try await get(path))
+    }
+
+    /// Fetches every member of a collection concurrently.
+    func members(_ path: String, limit: Int = 512) async throws -> [RedfishResource] {
+        let collection = try await collection(path)
+        let paths = Array(collection.members.prefix(limit))
+        return await withTaskGroup(of: RedfishResource?.self) { group in
+            for member in paths {
+                group.addTask { try? await self.resource(member) }
+            }
+            var result: [RedfishResource] = []
+            for await item in group where item != nil { result.append(item!) }
+            return result.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        }
+    }
+
+    /// Fetches a set of independent resources concurrently.
+    func resources(_ paths: [String]) async -> [String: RedfishResource] {
+        await withTaskGroup(of: (String, RedfishResource?).self) { group in
+            for path in paths {
+                group.addTask { (path, try? await self.resource(path)) }
+            }
+            var result: [String: RedfishResource] = [:]
+            for await (path, resource) in group {
+                if let resource { result[path] = resource }
+            }
+            return result
+        }
+    }
+
+    @discardableResult
+    func post(_ path: String, json: [String: Any]) async throws -> JSONValue {
+        let body = try JSONSerialization.data(withJSONObject: json)
+        let response = try await send(path: Self.normalize(path), method: "POST", body: body)
+        return (try? decode(response)) ?? .null
+    }
+
+    @discardableResult
+    func patch(_ path: String, json: [String: Any]) async throws -> JSONValue {
+        let body = try JSONSerialization.data(withJSONObject: json)
+        let response = try await send(path: Self.normalize(path), method: "PATCH", body: body)
+        return (try? decode(response)) ?? .null
+    }
+
+    @discardableResult
+    func delete(_ path: String) async throws -> JSONValue {
+        let response = try await send(path: Self.normalize(path), method: "DELETE", body: nil)
+        return (try? decode(response)) ?? .null
+    }
+
+    /// Invokes a Redfish action target.
+    @discardableResult
+    func invoke(_ target: String, json: [String: Any] = [:]) async throws -> JSONValue {
+        try await post(target, json: json)
+    }
+
+    // MARK: - Transport
+
+    private func send(
+        path: String,
+        method: String,
+        body: Data?,
+        query: [URLQueryItem] = [],
+        allowReauth: Bool = true
+    ) async throws -> HTTPResponse {
+        var headers: [String: String] = [
+            "Accept": "application/json",
+            "OData-Version": "4.0",
+        ]
+        if let body {
+            headers["Content-Type"] = "application/json"
+            _ = body
+        }
+        if let sessionToken {
+            headers["X-Auth-Token"] = sessionToken
+        } else {
+            let raw = "\(credentials.username):\(credentials.password)"
+            headers["Authorization"] = "Basic " + Data(raw.utf8).base64EncodedString()
+        }
+
+        let response: HTTPResponse
+        do {
+            response = try await http.request(path: path, method: method, headers: headers, body: body, query: query)
+        } catch let error as RackPilotError {
+            if case .unauthorized = error, allowReauth, sessionToken != nil {
+                try await reauthenticate()
+                return try await send(path: path, method: method, body: body, query: query, allowReauth: false)
+            }
+            throw error
+        }
+
+        if response.status == 401, allowReauth {
+            if sessionToken != nil {
+                try await reauthenticate()
+                return try await send(path: path, method: method, body: body, query: query, allowReauth: false)
+            }
+            throw RackPilotError.unauthorized
+        }
+        if response.status == 403 { throw RackPilotError.forbidden }
+        if response.status == 404 { throw RackPilotError.notFound(path) }
+        if !(200 ..< 300).contains(response.status) {
+            throw redfishError(from: response, fallbackStatus: response.status)
+        }
+        return response
+    }
+
+    private func reauthenticate() async throws {
+        sessionToken = nil
+        sessionLocation = nil
+        try await authenticate()
+    }
+
+    private func decode(_ response: HTTPResponse) throws -> JSONValue {
+        guard !response.body.isEmpty else { return .object([:]) }
+        do {
+            return try JSONDecoder().decode(JSONValue.self, from: response.body)
+        } catch {
+            throw RackPilotError.decoding(String(response.text.prefix(300)))
+        }
+    }
+
+    private func redfishError(from response: HTTPResponse, fallbackStatus: Int) -> RackPilotError {
+        if let value = try? JSONDecoder().decode(JSONValue.self, from: response.body),
+           let error = value["error"] {
+            let code = error.string(at: "code") ?? "unknown"
+            let message = error.string(at: "message") ?? response.text
+            let resolution = error["@Message.ExtendedInfo"]?.arrayValue?
+                .compactMap { $0.string(at: "Resolution") }.first
+            return .redfishError(code: code, message: message, resolution: resolution)
+        }
+        return .httpStatus(fallbackStatus, body: response.text)
+    }
+
+    /// Normalizes absolute Redfish URLs (as returned by the device) to paths.
+    static func normalize(_ path: String) -> String {
+        if path.hasPrefix("http://") || path.hasPrefix("https://") {
+            if let url = URL(string: path) {
+                let value = url.path
+                return value.isEmpty ? "/" : value
+            }
+        }
+        return path.hasPrefix("/") ? path : "/" + path
+    }
+}
