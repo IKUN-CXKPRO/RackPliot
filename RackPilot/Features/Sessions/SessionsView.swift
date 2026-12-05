@@ -33,16 +33,11 @@ struct SessionsView: View {
             }
         }
         .task(id: environment.selectedProfileID) {
+            // Read once when the page appears; refreshing is a manual action, since a
+            // recurring read costs a full RACADM round trip on this firmware.
             guard let service = environment.service else { return }
             manager.attach(service)
             await manager.refresh()
-            // Sessions change while the page is open (a new SSH channel, a browser tab
-            // closing), so keep the list current instead of showing a stale snapshot.
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
-                guard !Task.isCancelled else { break }
-                await manager.refresh()
-            }
         }
     }
 
