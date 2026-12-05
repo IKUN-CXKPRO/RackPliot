@@ -16,6 +16,7 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
     case storage
     case power
     case thermal
+    case fans
     case logs
     case bios
     case network
@@ -40,6 +41,8 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
         case .hardware: return "硬件清册"
         case .storage: return "存储"
         case .power: return "电源"
+        case .fans: return "风扇控制"
+        case .fans: return "风扇控制"
         case .thermal: return "温度与风扇"
         case .logs: return "日志"
         case .bios: return "BIOS 与启动"
@@ -65,6 +68,7 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
         case .hardware: return "cpu"
         case .storage: return "internaldrive"
         case .power: return "bolt"
+        case .fans: return "fan"
         case .thermal: return "thermometer.medium"
         case .logs: return "list.bullet.rectangle"
         case .bios: return "memorychip"
@@ -86,7 +90,7 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
     var section: NavSection {
         switch self {
         case .dashboard: return .overview
-        case .system, .hardware, .storage, .power, .thermal, .logs: return .server
+        case .system, .hardware, .storage, .power, .thermal, .fans, .logs: return .server
         case .bios, .network, .users, .sessions, .racadm, .alerts, .virtualMedia: return .management
         case .firmware, .jobs, .licenses, .lifecycle, .diagnostics: return .advanced
         case .settings: return .app

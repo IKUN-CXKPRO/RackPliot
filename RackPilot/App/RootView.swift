@@ -69,6 +69,7 @@ struct RootView: View {
             case .storage: StorageView()
             case .power: PowerView()
             case .thermal: ThermalView()
+            case .fans: FanControlView()
             case .logs: LogsView()
             case .bios: BiosView()
             case .network: NetworkView()
