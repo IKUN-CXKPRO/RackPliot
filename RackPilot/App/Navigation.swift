@@ -20,6 +20,7 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
     case bios
     case network
     case users
+    case sessions
     case alerts
     case virtualMedia
     case firmware
@@ -43,6 +44,7 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
         case .bios: return "BIOS 与启动"
         case .network: return "iDRAC 网络与服务"
         case .users: return "用户与安全"
+        case .sessions: return "会话管理"
         case .alerts: return "告警"
         case .virtualMedia: return "虚拟介质"
         case .firmware: return "固件"
@@ -66,6 +68,7 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
         case .bios: return "memorychip"
         case .network: return "network"
         case .users: return "person.2.badge.key"
+        case .sessions: return "person.badge.key"
         case .alerts: return "bell.badge"
         case .virtualMedia: return "opticaldisc"
         case .firmware: return "arrow.down.circle"
@@ -81,7 +84,7 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .dashboard: return .overview
         case .system, .hardware, .storage, .power, .thermal, .logs: return .server
-        case .bios, .network, .users, .alerts, .virtualMedia: return .management
+        case .bios, .network, .users, .sessions, .alerts, .virtualMedia: return .management
         case .firmware, .jobs, .licenses, .lifecycle, .diagnostics: return .advanced
         case .settings: return .app
         }

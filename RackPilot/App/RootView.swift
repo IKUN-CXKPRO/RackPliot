@@ -73,6 +73,7 @@ struct RootView: View {
             case .bios: BiosView()
             case .network: NetworkView()
             case .users: UsersView()
+            case .sessions: SessionsView()
             case .alerts: AlertsView()
             case .virtualMedia: VirtualMediaView()
             case .firmware: FirmwareView()
