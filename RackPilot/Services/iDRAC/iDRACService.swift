@@ -96,7 +96,8 @@ actor iDRACService {
     /// `closeOtherSessions()` can tell it apart from SSH sessions opened by other
     /// clients. Without it, either this app's own channel or another admin's is closed
     /// indiscriminately.
-    private var ownSSHSessionID: String?
+    /// RACADM session id of the SSH control master owned by this app.
+    private(set) var ownSSHSessionID: String?
 
     /// RACADM client, created on first use.
     var racadm: RACADMClient {

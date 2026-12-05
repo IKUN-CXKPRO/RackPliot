@@ -16,6 +16,7 @@ struct SessionsView: View {
     @EnvironmentObject private var environment: AppEnvironment
     @State private var manager: SessionManagementService?
     @State private var pendingRelease: RemoteSession?
+    @State private var showReleaseOthers = false
 
     var body: some View {
         Group {
@@ -74,7 +75,25 @@ struct SessionsView: View {
                     Label("释放 RackPilot 会话", systemImage: "trash")
                 }
                 .disabled(manager.isLoading || !manager.sessions.contains(where: \.ownedByApp))
+
+                Button(role: .destructive) {
+                    showReleaseOthers = true
+                } label: {
+                    Label("关闭其他会话", systemImage: "person.badge.minus")
+                }
+                .disabled(manager.isLoading || !manager.sessions.contains(where: { !$0.ownedByApp }))
             }
+        }
+        .confirmationDialog(
+            "关闭其他所有会话",
+            isPresented: $showReleaseOthers
+        ) {
+            Button("关闭其他会话", role: .destructive) {
+                Task { await manager.releaseOthers() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将登出所有非 RackPilot 的会话（例如浏览器中打开的 iDRAC 页面）。RackPilot 自己的 Redfish 与 SSH 通道会保留。")
         }
         .confirmationDialog(
             "释放会话",
@@ -104,6 +123,9 @@ struct SessionsView: View {
                     key: "RackPilot 创建",
                     value: String(manager.sessions.filter(\.ownedByApp).count)
                 )
+                if let status = environment.channelStatus {
+                    KeyValueRow(key: "已预留通道", value: status)
+                }
                 if manager.isLoading {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
@@ -119,11 +141,14 @@ struct SessionsView: View {
             TableColumn("会话 ID") { session in
                 Text(session.remoteID).monospaced()
             }
-            TableColumn("类型") { session in
-                Text(session.kind.rawValue)
+            TableColumn("来源") { session in
+                Text(session.source.rawValue)
             }
             TableColumn("用户") { session in
                 Text(session.userName.isEmpty ? "—" : session.userName)
+            }
+            TableColumn("地址") { session in
+                Text(session.clientAddress.isEmpty ? "—" : session.clientAddress)
             }
             TableColumn("创建时间") { session in
                 Text(Format.relative(session.created))
@@ -142,8 +167,9 @@ struct SessionsView: View {
 
     private var footnote: some View {
         Text("""
-        iDRAC7 同时允许的会话数量有限。达到上限后所有登录都会失败，并提示 \
-        RAC0218。RackPilot 只会批量释放自己创建的会话；其他客户端的会话需要逐个确认后释放。
+        iDRAC7 同时允许的会话数量有限，SSH 与 GUI 会话还各有独立限额。达到上限后所有登录都会失败并提示 RAC0218，\
+        甚至无法再打开 SSH。列表合并了 Redfish 会话与 racadm getssninfo 的 SSH/GUI 会话；\
+        RackPilot 只会批量释放自己创建的会话，其他客户端的会话需要确认后释放。
         """)
         .font(.caption)
         .foregroundStyle(.secondary)
