@@ -32,13 +32,23 @@ class FeatureViewModel: ObservableObject {
         isLoading = false
     }
 
-    /// Runs a mutating operation; on success the caller usually reloads.
+    /// Set by the owning view so a successful mutation can refresh the page.
+    ///
+    /// Previously each call site was expected to reload after `performAction`, and
+    /// most did not, which left the UI showing pre-change values after a successful
+    /// write. Refreshing centrally makes that impossible to forget.
+    var reloadHandler: (() async -> Void)?
+
+    /// Runs a mutating operation and refreshes the page when it succeeds.
     func performAction(_ work: @escaping () async throws -> Void) async -> Bool {
         isLoading = true
         errorMessage = nil
         do {
             try await work()
             isLoading = false
+            if let reloadHandler {
+                await reloadHandler()
+            }
             return true
         } catch let error as RackPilotError {
             errorMessage = error.localizedDescription
