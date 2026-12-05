@@ -51,6 +51,12 @@ final class ConsoleLaunchController: NSObject {
     /// off-screen window.
     private var auxiliaryWindows: [NSWindow] = []
 
+    /// Guards against starting the viewer twice.
+    ///
+    /// A second `connectRPViewer()` call tears down the first session (the page ends up
+    /// with sockets closing at 1006), and `didFinish` can fire more than once.
+    private var hasStartedViewer = false
+
     /// Called when the viewer web view exists and can be displayed.
     var onViewerCreated: ((WKWebView) -> Void)?
     /// Called whenever the phase changes.
@@ -95,6 +101,7 @@ final class ConsoleLaunchController: NSObject {
 
     /// Ends the console session.
     func release() {
+        hasStartedViewer = false
         for window in auxiliaryWindows {
             window.orderOut(nil)
         }
@@ -255,6 +262,8 @@ final class ConsoleLaunchController: NSObject {
     /// and a blank console. The call is therefore delayed until the container reports a
     /// usable size.
     private func startViewer(in viewer: WKWebView) {
+        guard !hasStartedViewer else { return }
+        hasStartedViewer = true
         setPhase(.connecting)
         let script = """
         (function () {
