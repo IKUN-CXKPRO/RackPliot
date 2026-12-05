@@ -99,7 +99,10 @@ struct UsersView: View {
                 sessionsSection
             }
         }
-        .task { await reload() }
+        .task {
+            model.reloadHandler = { [weak model] in await model?.load(service: environment.service!) }
+            await reload()
+        }
         .sheet(isPresented: $showCreate) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("新建用户").font(.headline)

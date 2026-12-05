@@ -144,7 +144,10 @@ struct LifecycleView: View {
                 }
             }
         }
-        .task { await reload() }
+        .task {
+            model.reloadHandler = { [weak model] in await model?.load(service: environment.service!) }
+            await reload()
+        }
         .sheet(item: Binding(get: { pendingOperation.map { Operation(kind: $0) } }, set: { pendingOperation = $0?.kind })) { operation in
             DestructiveConfirmation(
                 title: operation.kind == "export" ? "确认导出系统配置" : "确认导入系统配置",

@@ -57,7 +57,10 @@ struct AlertsView: View {
                 unavailableSection
             }
         }
-        .task { await reload() }
+        .task {
+            model.reloadHandler = { [weak model] in await model?.load(service: environment.service!) }
+            await reload()
+        }
     }
 
     private func reload() async {

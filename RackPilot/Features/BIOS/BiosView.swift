@@ -125,7 +125,10 @@ struct BiosView: View {
                 attributeTable
             }
         }
-        .task { await reload() }
+        .task {
+            model.reloadHandler = { [weak model] in await model?.load(service: environment.service!) }
+            await reload()
+        }
         .sheet(isPresented: $showBootConfirm) {
             DestructiveConfirmation(
                 title: "确认设置一次性启动",

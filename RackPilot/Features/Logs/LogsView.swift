@@ -154,7 +154,10 @@ struct LogsView: View {
                 pager
             }
         }
-        .task { await reload() }
+        .task {
+            model.reloadHandler = { [weak model] in await model?.load(service: environment.service!) }
+            await reload()
+        }
         .sheet(isPresented: $showClearConfirmation) {
             DestructiveConfirmation(
                 title: "确认清除日志",

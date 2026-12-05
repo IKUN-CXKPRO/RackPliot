@@ -78,7 +78,10 @@ struct NetworkView: View {
                 hostInterfacesSection
             }
         }
-        .task { await reload() }
+        .task {
+            model.reloadHandler = { [weak model] in await model?.load(service: environment.service!) }
+            await reload()
+        }
         .sheet(item: $pendingWrite) { write in
             DestructiveConfirmation(
                 title: write.title,

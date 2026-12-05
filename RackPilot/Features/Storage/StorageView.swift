@@ -102,7 +102,10 @@ struct StorageView: View {
                 limitationsSection
             }
         }
-        .task { await reload() }
+        .task {
+            model.reloadHandler = { [weak model] in await model?.load(service: environment.service!) }
+            await reload()
+        }
         .sheet(item: $pendingAction) { action in
             DestructiveConfirmation(
                 title: action.title,

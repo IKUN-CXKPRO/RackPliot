@@ -119,7 +119,10 @@ struct ThermalView: View {
                 rawSection
             }
         }
-        .task { await reload() }
+        .task {
+            model.reloadHandler = { [weak model] in await model?.load(service: environment.service!) }
+            await reload()
+        }
         .onDisappear { model.stopPolling() }
         .sheet(item: $exportDocument) { document in
             ExportSheet(document: document, suggestedName: "rackpilot-thermal.csv")

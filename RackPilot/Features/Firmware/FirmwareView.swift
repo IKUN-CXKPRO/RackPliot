@@ -117,7 +117,10 @@ struct FirmwareView: View {
                 }
             }
         }
-        .task { await reload() }
+        .task {
+            model.reloadHandler = { [weak model] in await model?.load(service: environment.service!) }
+            await reload()
+        }
         .fileImporter(isPresented: $showFilePicker, allowedContentTypes: [.data]) { result in
             if case let .success(url) = result {
                 pendingFile = url

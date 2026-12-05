@@ -125,7 +125,10 @@ struct PowerView: View {
                 rawSection
             }
         }
-        .task { await reload() }
+        .task {
+            model.reloadHandler = { [weak model] in await model?.load(service: environment.service!) }
+            await reload()
+        }
         .onDisappear { model.stopPolling() }
         .sheet(item: Binding(get: { pendingReset.map { ResetRequest(type: $0) } }, set: { pendingReset = $0?.type })) { request in
             DestructiveConfirmation(
