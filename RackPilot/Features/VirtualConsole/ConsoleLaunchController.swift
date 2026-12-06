@@ -380,6 +380,13 @@ final class ConsoleLaunchController: NSObject {
                     self.viewerWebView = candidate
                     self.onViewerCreated?(candidate)
                     self.setPhase(.streaming)
+                    // The promoted view leaves an off-screen window, so give the page a
+                    // resize it can observe and take keyboard focus: without both, the
+                    // canvas keeps its old geometry and key events go nowhere.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                        candidate.window?.makeFirstResponder(candidate)
+                        candidate.evaluateJavaScript("window.dispatchEvent(new Event('resize'));")
+                    }
                     self.detectVideoSignal(in: candidate)
                 }
             }
@@ -524,8 +531,11 @@ extension ConsoleLaunchController: WKUIDelegate {
             // Secondary window (the remote-presence certificate notice). WebKit only
             // loads a popup that is attached to a window, so give it a tiny off-screen
             // one and keep it out of the user's way.
+            // The window must be big enough to lay the viewer out properly: a 1x1 window
+            // made the page compute a 1x1 canvas, which left the console blank and broke
+            // mouse mapping and keyboard focus entirely. It is still off-screen.
             let auxWindow = NSWindow(
-                contentRect: NSRect(x: -2000, y: -2000, width: 1, height: 1),
+                contentRect: NSRect(x: -4000, y: -4000, width: 1280, height: 800),
                 styleMask: [.borderless],
                 backing: .buffered,
                 defer: false
