@@ -39,6 +39,9 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
     /// Viewer web view created for `window.open`, which keeps the opener relationship
     /// the page depends on.
     private var viewerWebView: WKWebView?
+    /// Every popup URL, in order, to see which windows the viewer opens.
+    private var popupURLs: [String] = []
+    private var auxiliaryWindows: [NSWindow] = []
     private var probeUser: String { config.user }
     private var probePassword: String { config.password }
     private var viewerWindow: NSWindow?
@@ -62,6 +65,18 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
         webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 800), configuration: configuration)
         super.init()
         controller.add(self, name: "probe")
+        // The video socket is `wss://host:10203/` using the iDRAC's self-signed
+        // certificate. Its TLS handshake never reaches WKNavigationDelegate, so the pin
+        // there cannot help and the socket dies with code 1006. This WebKit private
+        // switch applies to the network layer and covers WebSocket as well.
+        for name in ["_setAllowsAnySSLCertificate:", "setAllowsAnySSLCertificate:"] {
+            let selector = Selector(name)
+            if webView.responds(to: selector) {
+                webView.perform(selector, with: true)
+                log("applied " + name)
+                break
+            }
+        }
         webView.navigationDelegate = self
         webView.uiDelegate = self
 
@@ -127,6 +142,15 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
           post('hasWebSocket=' + ('WebSocket' in window));
           post('canvasLookup=' + (document.getElementById('kvmCanvas') ? 'found' : 'missing'));
           window.addEventListener('unhandledrejection', (e) => post('Promise reject: ' + e.reason));
+          const nativeGetContext = HTMLCanvasElement.prototype.getContext;
+          HTMLCanvasElement.prototype.getContext = function (type) {
+            post('canvas.getContext: ' + type + ' on ' + (this.id || this.tagName));
+            var ctx = nativeGetContext.apply(this, arguments);
+            post('  -> ' + (ctx ? 'ok' : 'NULL'));
+            return ctx;
+          };
+          if (window.WebGLRenderingContext) { post('WebGLRenderingContext present'); }
+          if (window.Worker) { post('Worker present'); }
           post('tap installed');
         })();
         """
@@ -276,6 +300,37 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
         startViewerAndInspect()
     }
 
+    /// Reads the viewer's own error code before anything is started.
+    ///
+    /// `launchKVM` returns immediately when `html5ErrorCode` is non-null, and that code
+    /// is the only thing that explains why no canvas context is ever requested.
+    private func readViewerState(in viewer: WKWebView) {
+        let script = """
+        (function () {
+          var holder = document.getElementById('canvasParentDiv');
+          return JSON.stringify({
+            code: (typeof html5ErrorCode === 'undefined') ? 'undefined' : String(html5ErrorCode),
+            funcName: (typeof html5ErrorFunc === 'undefined') ? 'undefined' : String(html5ErrorFunc),
+            hasLaunchKVM: typeof launchKVM,
+            hasViewer: typeof htmlViewer,
+            holderW: holder ? holder.clientWidth : -1,
+            holderH: holder ? holder.clientHeight : -1,
+            innerW: window.innerWidth,
+            innerH: window.innerHeight
+          });
+        })();
+        """
+        viewer.evaluateJavaScript(script) { [weak self] result, error in
+            guard let self else { return }
+            if let error {
+                self.log("viewer state error: \(error.localizedDescription)")
+            } else {
+                self.log("VIEWER STATE: \(result ?? "(nil)")")
+            }
+            self.startViewerAndInspect()
+        }
+    }
+
     /// Drives the viewer the way its own login form does.
     ///
     /// `launchKVM(user, pass, port, ip)` is the only entry point that configures
@@ -285,19 +340,23 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
         let target = viewerWebView ?? webView
         let user = probeUser.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
         let pass = probePassword.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
+        let u = probeUser.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
+        let pw = probePassword.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
         let script = """
         (function () {
-          var userArg = '\(user)', passArg = '\(pass)', portArg = \(kvmPort), ipArg = '\(config.host)';
-          var out = { hasLaunchKVM: typeof launchKVM, hasViewer: typeof htmlViewer };
-          try {
-            launchKVM(userArg, passArg, String(portArg), ipArg);
-            out.called = true;
-          } catch (e) {
-            out.error = String(e);
-          }
-          return JSON.stringify(out);
+          var holder = document.getElementById('canvasParentDiv');
+          var w = holder && holder.clientWidth > 0 ? holder.clientWidth : (window.innerWidth || 1200);
+          var h = holder && holder.clientHeight > 0 ? holder.clientHeight : (window.innerHeight || 700);
+          if (!holder) { return 'no-holder'; }
+          // launchKVM registers the callbacks the state machine needs; call once only.
+          launchKVM('USERARG', 'PASSARG', 'PORTARG', 'HOSTARG');
+          return JSON.stringify({ w: w, h: h, called: 'launchKVM' });
         })();
         """
+        .replacingOccurrences(of: "USERARG", with: u)
+        .replacingOccurrences(of: "PASSARG", with: pw)
+        .replacingOccurrences(of: "HOSTARG", with: config.host)
+        .replacingOccurrences(of: "PORTARG", with: String(kvmPort))
         target.evaluateJavaScript(script) { [weak self] result, error in
             guard let self else { return }
             if let error {
@@ -312,8 +371,46 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
         }
     }
 
+    /// Reports the canvas state of each window so we can tell which one is drawing.
+    private func inspectAllWindows() {
+        let windows: [(String, WKWebView)] = auxiliaryWindows.compactMap { win in
+            (win.contentView as? WKWebView).map { (win.title, $0) }
+        }
+        for (name, view) in windows {
+            let js = """
+            (function () {
+              var c = document.getElementById('kvmCanvas');
+              return JSON.stringify({
+                title: document.title,
+                hasViewer: typeof htmlViewer,
+                running: (typeof bLaunchViewer !== 'undefined') ? !!bLaunchViewer : 'undef',
+                canvas: c ? (function(){
+                  var r = c.getBoundingClientRect();
+                  return { w: c.width, h: c.height, x: Math.round(r.x), y: Math.round(r.y),
+                           vw: Math.round(r.width), vh: Math.round(r.height) };
+                })() : null,
+                holder: (function(){
+                  var hd = document.getElementById('canvasParentDiv');
+                  if (!hd) return null;
+                  var r = hd.getBoundingClientRect();
+                  return { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) };
+                })(),
+                text: (document.body ? document.body.innerText : '').slice(0, 60)
+              });
+            })();
+            """
+            view.evaluateJavaScript(js) { [weak self] r, _ in
+                self?.log("AUX \(name): \(r ?? "(nil)")")
+            }
+        }
+    }
+
     private func inspectViewer() {
-        let target = viewerWebView ?? webView
+        guard let target = viewerWebView else {
+            log("no viewer web view; inspecting host")
+            finish("no-viewer")
+            return
+        }
         let script = """
         (function () {
           var buttons = [];
@@ -331,11 +428,36 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
             buttons: buttons.slice(0, 40),
             canvas: (function () {
               var c = document.getElementById('kvmCanvas');
-              return c ? { w: c.width, h: c.height } : null;
+              if (!c) { return null; }
+              var painted = false;
+              try {
+                var ctx = c.getContext('2d');
+                if (ctx) {
+                  var d = ctx.getImageData(0, 0, Math.min(c.width, 40), Math.min(c.height, 40)).data;
+                  for (var i = 0; i < d.length; i += 4) {
+                    if (d[i] || d[i+1] || d[i+2]) { painted = true; break; }
+                  }
+                }
+              } catch (e) { painted = 'err:' + e; }
+              return {
+                w: c.width, h: c.height,
+                cssW: c.clientWidth, cssH: c.clientHeight,
+                painted: painted,
+                count: document.querySelectorAll('canvas').length
+              };
             })(),
             htmlViewerKeys: (window.htmlViewer && typeof window.htmlViewer === 'object')
               ? Object.keys(window.htmlViewer).slice(0, 30) : null,
-            sockets: window.__probeSockets || []
+            html5ErrorCode: (typeof html5ErrorCode !== 'undefined') ? String(html5ErrorCode) : 'undefined',
+          html5ErrorFunc: (typeof html5ErrorFunc !== 'undefined') ? String(html5ErrorFunc) : 'undefined',
+          viewerWidth: (typeof viewerWidth !== 'undefined') ? viewerWidth : 'undefined',
+          viewerHeight: (typeof viewerHeight !== 'undefined') ? viewerHeight : 'undefined',
+          canvasParent: (function () {
+            var p = document.getElementById('canvasParentDiv');
+            return p ? { w: p.clientWidth, h: p.clientHeight } : null;
+          })(),
+          bLaunchViewer: (typeof bLaunchViewer !== 'undefined') ? String(bLaunchViewer) : 'undefined',
+          sockets: window.__probeSockets || []
           });
         })();
         """
@@ -346,7 +468,10 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
             } else {
                 self.log("controls: \(result ?? "(nil)")")
             }
-            self.finish("viewer-inspected")
+            self.inspectAllWindows()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                self.finish("viewer-inspected")
+            }
         }
     }
 
@@ -370,7 +495,8 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         let url = navigationAction.request.url?.absoluteString ?? "?"
-        log("POPUP requested: \(url)")
+        popupURLs.append(url)
+        log("POPUP #\(popupURLs.count): \(url)")
         // Returning a real web view preserves window.opener; returning nil would make
         // the page load in the same view with no opener and crash immediately.
         log("popup: configuration received")
@@ -384,6 +510,16 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
         let child = WKWebView(frame: webView.bounds, configuration: configuration)
         child.navigationDelegate = self
         child.uiDelegate = self
+        guard viewerWebView == nil else {
+            log("POPUP (aux) #\(popupURLs.count): \(url)")
+            let aux = NSWindow(contentRect: NSRect(x: 60, y: 60, width: 900, height: 640),
+                               styleMask: [.titled], backing: .buffered, defer: false)
+            aux.title = "AUX #\(popupURLs.count)"
+            aux.contentView = child
+            aux.orderFront(nil)
+            auxiliaryWindows.append(aux)
+            return child
+        }
         viewerWebView = child
         // A popup needs its own window: moving it into the parent's window detaches the
         // opener's frame tree and the viewer loses access to top.localeObj again.
