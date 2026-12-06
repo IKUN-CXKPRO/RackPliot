@@ -13,6 +13,8 @@ struct ConnectionView: View {
     @EnvironmentObject private var environment: AppEnvironment
     @State private var draft = ConnectionProfile()
     @State private var password = ""
+    /// Certificate awaiting the user's approval, shown before the connection is tried.
+    @State private var pendingFingerprint: CertificateFingerprint?
     @State private var isEditing = false
     @State private var showDeleteConfirmation = false
 
@@ -150,7 +152,10 @@ struct ConnectionView: View {
 
     @ViewBuilder
     private var statusSection: some View {
-        switch environment.state {
+        if pendingFingerprint != nil {
+            certificateCard
+        } else {
+            switch environment.state {
         case .failed(let message):
             SectionCard(title: "连接失败", systemImage: "xmark.octagon") {
                 Text(message)
@@ -158,12 +163,10 @@ struct ConnectionView: View {
                     .textSelection(.enabled)
             }
         case .awaitingCertificateApproval:
-            SectionCard(title: "等待确认证书", systemImage: "lock.shield") {
-                Text("请在弹出的窗口中确认服务器证书指纹。")
-                    .foregroundStyle(.secondary)
+            certificateCard
+            default:
+                EmptyView()
             }
-        default:
-            EmptyView()
         }
     }
 
@@ -176,11 +179,57 @@ struct ConnectionView: View {
         isEditing = true
     }
 
+    /// Certificate confirmation card.
+    ///
+    /// iDRAC ships a self-signed certificate, so the first connection has to show the
+    /// fingerprint and let the user approve it. Doing the probe here keeps the decision
+    /// out of the connection layer, where a concurrent request could lose the
+    /// fingerprint and leave the user staring at a bare "TLS error".
+    @ViewBuilder
+    private var certificateCard: some View {
+        if let fingerprint = pendingFingerprint {
+            SectionCard(title: "确认服务器证书", systemImage: "lock.shield") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("这台 iDRAC 使用自签名证书。确认下方指纹与设备一致后再信任。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    KeyValueRow(key: "SHA-256", value: fingerprint.shortDescription)
+                    KeyValueRow(key: "主题", value: fingerprint.subjectSummary)
+                    KeyValueRow(key: "签发者", value: fingerprint.issuerSummary)
+                    HStack(spacing: 10) {
+                        Button("信任并连接") {
+                            Task { await trustAndConnect() }
+                        }
+                        .keyboardShortcut(.defaultAction)
+                        Button("取消") { pendingFingerprint = nil }
+                    }
+                }
+            }
+        }
+    }
+
     private func connect() async {
         var profile = draft
         if profile.name.isEmpty { profile.name = profile.host }
+
+        // Ask the server for its certificate first. If it is not trusted yet, show it
+        // and stop; connecting would only fail with an opaque TLS error.
+        if let fingerprint = try? await CertificateProbe.fingerprint(host: profile.host, port: profile.port),
+           !CertificateTrustStore.shared.isTrusted(fingerprint, for: profile.host) {
+            pendingFingerprint = fingerprint
+            return
+        }
+        pendingFingerprint = nil
         environment.upsert(profile, password: profile.rememberPassword ? password : nil)
         await environment.connect(profile: profile, password: password)
+    }
+
+    /// Persists the approved certificate and retries.
+    private func trustAndConnect() async {
+        guard let fingerprint = pendingFingerprint else { return }
+        CertificateTrustStore.shared.trust(fingerprint, for: draft.host)
+        pendingFingerprint = nil
+        await connect()
     }
 }
 
