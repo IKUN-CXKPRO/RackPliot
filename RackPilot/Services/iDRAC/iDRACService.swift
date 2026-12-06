@@ -97,6 +97,7 @@ enum IndicatorLEDState: String, CaseIterable, Sendable {
 actor iDRACService {
     let profile: ConnectionProfile
     private let password: String
+    let smtpWebClient: SMTPWebClient
     private(set) var redfish: RedfishClient
     private(set) var wsman: WSManClient
     private(set) var isConnected = false
@@ -143,6 +144,7 @@ actor iDRACService {
             credentials: .init(username: profile.username, password: password),
             preferSessionAuth: profile.preferSessionAuth
         )
+        self.smtpWebClient = SMTPWebClient(baseURL: baseURL, username: profile.username, password: password)
         self.wsman = WSManClient(baseURL: baseURL, username: profile.username, password: password)
         self.racadmClient = RACADMClient(
             transport: SSHTransport(
@@ -229,6 +231,7 @@ actor iDRACService {
     }
 
     func disconnect() async {
+        await smtpWebClient.logout()
         await redfish.logout()
         isConnected = false
     }

@@ -176,3 +176,27 @@
 桥接包装函数需声明形参，固件会把 `length == 0` 的函数视作空值。
 原生 Ctrl+Alt+Delete 使用页面 `applyMacro()` 的第 0 项；禁止模拟 DOM KeyboardEvent 代替协议宏。
 TLS 仍沿用用户已确认的证书指纹，不关闭视频加密或全局证书校验。
+
+## 原生警报管理（2026-12-06）
+
+实际固件通过 `eventfilters get -c idrac.alert.all` 返回逐事件 ID、类别、子类别、严重性、当前响应、
+允许响应、当前通知、允许通知及部分事件的 Recurrence。不能用新版固件的告警模型代替。
+单项保存使用 `idrac.alert.<category>.<subcategory>.<severity>`，并先重读许可值，再保存，再回读核对。
+
+- 总开关：`get/set iDRAC.IPMILan.AlertEnable`。
+- 陷阱：`get/set iDRAC.SNMP`（TrapFormat、AlertPort、AgentCommunity 等）；
+  `iDRAC.SNMP.Alert.1` 至 `.8`（DestAddr、Enable、SNMPv3Username）。
+  注意：RACADM 名称有 `SNMP.Alert`，Web configgroup 路径使用 `SNMPAlert`，两者不能混用。
+- 收件人：`iDRAC.EmailAlert.1` 至 `.4` 的 Enable、Address、CustomMsg。
+- SMTP：读取 `/data?get=alert_bool_smtp_auth_enable,alert_str_smtp_user,alert_str_smtp_address,alert_smtp_port`；
+  端口通过 **PUT** `/sysmgmt/2012/server/configgroup/iDRAC.RemoteHosts`；
+  地址/认证通过 **POST** `/postset?trapmail`。使用独立 Web Cookie 和 ST2，会话随断开退出。
+- 日志：`iDRAC.SysLog`（SysLogEnable、Server1–3、Port、PowerLogEnable、PowerLogInterval）。
+- 复现：仅固件返回 Recurrence 的温度统计事件，`eventfilters ... -r 0...365`。
+- Redfish 事件：`iDRAC.RedfishEventing.DeliveryRetryAttempts` 和 `DeliveryRetryIntervalInSeconds`；
+  `#IgnoreCertificateErrors` 在 RACADM 返回中只读，暂不提供可写开关。
+- 测试：`testemail -i 1...4`、`testtrap -i 1...8`、`eventfilters test -i <MessageID>`，
+  消息 ID 测试可能触发已配置电源响应，应用内必须确认；开发过程未执行。
+
+官方参考：[Dell iDRAC7/8 RACADM eventfilters](https://www.dell.com/support/manuals/en-us/poweredge-r730xd/idrac8_2.70.70.70_racadm/eventfilters?guid=guid-d0cb9d08-4b57-4457-b1d2-f37adbeda2a6)。
+命令语法以当前设备 `eventfilters help set` / `help testemail` / `help testtrap` 返回为最终依据。

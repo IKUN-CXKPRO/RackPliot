@@ -209,12 +209,17 @@
 | --- | --- | --- | --- | --- | --- |
 | ALT-001 | 事件服务状态 | Redfish | `EventService` | Implemented | 接口 |
 | ALT-002 | 事件订阅列表 | Redfish | `EventService/Subscriptions` | Implemented | 接口 |
-| ALT-003 | 告警测试 | Redfish | `EventService.SubmitTestEvent` | Implemented | 接口（未执行） |
-| ALT-004 | 告警启用/禁用与类别 | — | Redfish 无对应资源 | Blocked | — |
-| ALT-005 | 邮件告警 / SMTP | — | Redfish 无对应资源 | Blocked | — |
-| ALT-006 | SNMP Trap | — | Redfish 无对应资源 | Blocked | — |
-| ALT-007 | 事件过滤器 | — | Redfish 无对应资源 | Blocked | — |
-| ALT-008 | 自动事件响应策略 | — | Redfish 无对应资源 | Blocked | — |
+| ALT-003 | 邮件、SNMP、消息 ID 测试 | RACADM | `testemail` / `testtrap` / `eventfilters test` | Implemented | 本地测试通过；未发送真实通知 |
+| ALT-004 | 告警启用/禁用与类别 | RACADM | `iDRAC.IPMILan.AlertEnable`，类别为本地筛选 | Implemented | 真机读取；写入未执行 |
+| ALT-005 | 邮件目标 1–4 / SMTP 及认证 | RACADM / Web | `iDRAC.EmailAlert.n`、`RemoteHosts`、`postset?trapmail` | Implemented | 真机读取；保存未执行 |
+| ALT-006 | SNMP 协议、团体字、端口及目标 1–8 | RACADM | `iDRAC.SNMP`、`iDRAC.SNMP.Alert.n` | Implemented | 真机读取；保存未执行 |
+| ALT-007 | 事件过滤器、严重性、7 种通知通道 | RACADM | `eventfilters get/set -c <descriptor>` | Implemented | 真机全量读取；保存未执行 |
+| ALT-008 | 自动事件响应策略 | RACADM | 设备 `Permitted Filter Actions` 约束 + 二次确认 + 回读 | Implemented | 本地校验；未触发真实电源操作 |
+
+| ALT-009 | 远程 Syslog、功耗日志 | RACADM | `iDRAC.SysLog` | Implemented | 真机读取；保存未执行 |
+| ALT-010 | 温度统计复现间隔 0–365 天 | RACADM | `eventfilters set -c idrac.alert.system.tmps.<severity> -r` | Implemented | 真机读取；保存未执行 |
+| ALT-011 | Redfish 重试次数、重试间隔 | RACADM | `iDRAC.RedfishEventing` | Implemented | 真机读取；保存未执行 |
+| ALT-012 | Redfish 忽略证书错误 | RACADM / Web | 当前 RACADM 标记只读；Web 写接口待调查 | Researching | 界面只读展示，不能宣称配置已覆盖 |
 
 ## 14. Lifecycle Controller
 
