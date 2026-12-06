@@ -90,8 +90,15 @@ struct ConnectionView: View {
                 TextField("名称（可选）", text: $draft.name)
                 TextField("iDRAC 地址", text: $draft.host)
                     .textContentType(.URL)
-                TextField("端口", value: $draft.port, format: .number)
-                    .frame(width: 120)
+                HStack(spacing: 10) {
+                    TextField("HTTPS 端口", value: $draft.port, format: .number)
+                        .frame(width: 110)
+                    TextField("SSH 端口", value: $draft.sshPort, format: .number)
+                        .frame(width: 110)
+                    Text("端口转发时分别映射 443 和 22")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 TextField("用户名", text: $draft.username)
                     .textContentType(.username)
                 SecureField("密码", text: $password)

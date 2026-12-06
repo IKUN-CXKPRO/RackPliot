@@ -14,6 +14,12 @@ struct ConnectionProfile: Codable, Identifiable, Hashable, Sendable {
     var name: String
     var host: String
     var port: Int
+    /// SSH port for RACADM and IPMI-adjacent operations.
+    ///
+    /// Kept separate from the HTTPS port because a forwarded setup maps them to
+    /// different public ports (for example 443→23145 and 22→22145), and using the HTTPS
+    /// port for SSH would fail.
+    var sshPort: Int = 22
     var username: String
     var rememberPassword: Bool
     /// Use Redfish session auth (X-Auth-Token). Basic auth remains available as fallback.

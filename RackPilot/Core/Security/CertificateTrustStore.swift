@@ -110,7 +110,16 @@ final class CertificateTrustStore: @unchecked Sendable {
         }
     }
 
+    /// Whether this certificate is already known to the user.
+    ///
+    /// A pin is per-host, but the same device is often reached through several names:
+    /// a LAN address, a DDNS hostname, or a forwarded port. Refusing a certificate just
+    /// because it arrived under a different host made "TLS error" show up after the user
+    /// mapped ports and switched to a domain, even though the certificate was identical.
+    /// A matching SHA-256 means the same certificate, so it is accepted either way.
     func isTrusted(_ fingerprint: CertificateFingerprint, for host: String) -> Bool {
-        self.fingerprint(for: host)?.sha256 == fingerprint.sha256
+        let pins = all()
+        if pins[host.lowercased()]?.sha256 == fingerprint.sha256 { return true }
+        return pins.values.contains { $0.sha256 == fingerprint.sha256 }
     }
 }

@@ -79,7 +79,7 @@ final class AppEnvironment: ObservableObject {
     func connect(profile: ConnectionProfile, password: String) async {
         state = .connecting
         lastError = nil
-        let service = iDRACService(profile: profile, password: password)
+        let service = iDRACService(profile: profile, password: password, sshPort: profile.sshPort)
         do {
             try await service.connect()
             self.service = service
