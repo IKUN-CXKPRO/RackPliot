@@ -57,6 +57,15 @@ final class ConsoleLaunchController: NSObject {
     /// with sockets closing at 1006), and `didFinish` can fire more than once.
     private var hasStartedViewer = false
 
+    /// Viewer pages opened after the first one.
+    ///
+    /// The viewer re-opens itself once the session is established, and it is that second
+    /// window that reports `bLaunchViewer = true` and receives video frames. The first
+    /// window renders the toolbar but never connects, which is what produced a blank
+    /// console.
+    private var viewerCandidates: [WKWebView] = []
+    private var isPromoted = false
+
     /// Called when the viewer web view exists and can be displayed.
     var onViewerCreated: ((WKWebView) -> Void)?
     /// Called whenever the phase changes.
@@ -102,6 +111,8 @@ final class ConsoleLaunchController: NSObject {
     /// Ends the console session.
     func release() {
         hasStartedViewer = false
+        isPromoted = false
+        viewerCandidates.removeAll()
         for window in auxiliaryWindows {
             window.orderOut(nil)
         }
@@ -329,6 +340,28 @@ final class ConsoleLaunchController: NSObject {
         attempt(25)
     }
 
+    /// Promotes whichever viewer window actually reaches a running session.
+    ///
+    /// The viewer opens more than one window with the same URL; only the one whose
+    /// `bLaunchViewer` turns true has a live video session, so that is the one to show.
+    private func watchForLiveViewer() {
+        guard !isPromoted, !viewerCandidates.isEmpty else { return }
+        for candidate in viewerCandidates {
+            candidate.evaluateJavaScript("typeof bLaunchViewer !== 'undefined' && !!bLaunchViewer") { [weak self] result, _ in
+                guard let self, !self.isPromoted else { return }
+                if let live = result as? Bool, live {
+                    self.isPromoted = true
+                    self.viewerWebView = candidate
+                    self.onViewerCreated?(candidate)
+                    self.setPhase(.streaming)
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+            self.watchForLiveViewer()
+        }
+    }
+
     /// Watches the canvas until it receives a real frame.
     ///
     /// The viewer starts at the HTML default size and only grows once video data
@@ -439,6 +472,7 @@ extension ConsoleLaunchController: WKUIDelegate {
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
         MainActor.assumeIsolated {
+            let url = navigationAction.request.url?.absoluteString ?? ""
             let child = WKWebView(frame: webView.bounds, configuration: configuration)
             child.navigationDelegate = self
             child.uiDelegate = self
@@ -447,6 +481,13 @@ extension ConsoleLaunchController: WKUIDelegate {
                 onViewerCreated?(child)
                 return child
             }
+            // A second viewer page is a candidate for the live session; park it but keep
+            // watching it.
+            if url.contains("virtualconsolehtml5.html") {
+                viewerCandidates.append(child)
+                watchForLiveViewer()
+            }
+
             // Cap the parked windows: the viewer occasionally re-opens itself, and
             // without a limit every cycle would leave another window behind.
             guard auxiliaryWindows.count < 4 else {
