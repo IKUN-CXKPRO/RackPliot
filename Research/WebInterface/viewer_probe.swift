@@ -123,6 +123,7 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
               post('WS close: ' + url + ' code=' + e.code + ' reason=' + e.reason);
             });
             socket.addEventListener('message', (e) => {
+              window.__probeFrames = (window.__probeFrames || 0) + 1;
               post('WS message: ' + (typeof e.data === 'string' ? e.data.length : (e.data.byteLength || 0)) + ' bytes');
             });
             return socket;
@@ -336,8 +337,11 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
     /// `launchKVM(user, pass, port, ip)` is the only entry point that configures
     /// `RPViewer` and opens the WebSocket. The page stops at an idle canvas until it is
     /// called, which is exactly the "page renders but no picture" symptom.
+    private var didStart = false
+
     private func startViewerAndInspect() {
-        let target = viewerWebView ?? webView
+        guard !didStart, let target = viewerWebView else { return }
+        didStart = true
         let user = probeUser.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
         let pass = probePassword.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
         let u = probeUser.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
@@ -371,6 +375,28 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
         }
     }
 
+    /// Saves a PNG of each window, so we can see whether anything is actually drawn.
+    private func captureWindows() {
+        let targets: [(String, WKWebView)] = [(("viewer"), viewerWebView)].compactMap {
+            guard let v = $0.1 else { return nil }
+            return ($0.0, v)
+        } + auxiliaryWindows.compactMap { win in
+            (win.contentView as? WKWebView).map { (win.title, $0) }
+        }
+        for (name, view) in targets {
+            let bounds = view.bounds
+            guard bounds.width > 1, bounds.height > 1,
+                  let rep = view.bitmapImageRepForCachingDisplay(in: bounds) else { continue }
+            view.cacheDisplay(in: bounds, to: rep)
+            if let data = rep.representation(using: .png, properties: [:]) {
+                let safe = name.replacingOccurrences(of: " ", with: "_")
+                let path = "/tmp/vc_capture_\(safe).png"
+                try? data.write(to: URL(fileURLWithPath: path))
+                log("capture: \(path) (\(data.count) bytes)")
+            }
+        }
+    }
+
     /// Reports the canvas state of each window so we can tell which one is drawing.
     private func inspectAllWindows() {
         let windows: [(String, WKWebView)] = auxiliaryWindows.compactMap { win in
@@ -384,6 +410,8 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
                 title: document.title,
                 hasViewer: typeof htmlViewer,
                 running: (typeof bLaunchViewer !== 'undefined') ? !!bLaunchViewer : 'undef',
+                frames: (window.__probeFrames || 0),
+                sessionStatus: (typeof sessionStatusCallback === 'function') ? 'present' : 'absent',
                 canvas: c ? (function(){
                   var r = c.getBoundingClientRect();
                   return { w: c.width, h: c.height, x: Math.round(r.x), y: Math.round(r.y),
@@ -468,6 +496,7 @@ final class ViewerProbe: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptM
             } else {
                 self.log("controls: \(result ?? "(nil)")")
             }
+            self.captureWindows()
             self.inspectAllWindows()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                 self.finish("viewer-inspected")

@@ -83,6 +83,7 @@ struct RootView: View {
             case .licenses: LicensesView()
             case .lifecycle: LifecycleView()
             case .diagnostics: DiagnosticsView()
+            case .deviceConfiguration: DeviceConfigurationView()
             case .settings: AppSettingsView()
             }
         } else {

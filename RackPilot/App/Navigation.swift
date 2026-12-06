@@ -30,6 +30,7 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
     case licenses
     case lifecycle
     case diagnostics
+    case deviceConfiguration
     case settings
 
     var id: String { rawValue }
@@ -56,6 +57,7 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
         case .jobs: return "作业队列"
         case .licenses: return "许可证"
         case .lifecycle: return "Lifecycle Controller"
+        case .deviceConfiguration: return "设备高级配置"
         case .diagnostics: return "诊断与故障排除"
         case .settings: return "设置"
         }
@@ -82,6 +84,7 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
         case .jobs: return "checklist"
         case .licenses: return "key"
         case .lifecycle: return "gearshape.2"
+        case .deviceConfiguration: return "switch.2"
         case .diagnostics: return "stethoscope"
         case .settings: return "slider.horizontal.3"
         }
@@ -92,7 +95,7 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
         case .dashboard: return .overview
         case .system, .hardware, .storage, .power, .thermal, .fans, .logs: return .server
         case .bios, .network, .users, .sessions, .racadm, .alerts, .virtualMedia: return .management
-        case .firmware, .jobs, .licenses, .lifecycle, .diagnostics: return .advanced
+        case .firmware, .jobs, .licenses, .lifecycle, .diagnostics, .deviceConfiguration: return .advanced
         case .settings: return .app
         }
     }
