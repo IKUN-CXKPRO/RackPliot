@@ -14,10 +14,8 @@
 //  3. Open `virtualconsolehtml5.html` with `window.open`. The viewer reads
 //     `window.opener.top.localeObj` at load time, so it must be a real popup; loading
 //     it in the same web view leaves `opener` null and the page throws immediately.
-//  4. Call `launchKVM(user, pass, port, ip)` in the popup. The viewer renders its
-//     toolbar but never opens a socket until this is called - it expects to be started
-//     from its own login form, which is why a hand-built URL left a blank canvas.
-//     The socket it opens is `wss://<host>:<kvmPort>/`.
+//  4. Let the viewer's onload workflow request temporary credentials and start KVM.
+//     Observe its protocol callbacks; bLaunchViewer is only a launch toggle.
 //
 
 import Foundation
@@ -28,6 +26,7 @@ enum ConsoleLaunchPhase: Equatable {
     case loggingIn
     case openingViewer
     case connecting
+    case waitingForVideo
     case streaming
     /// Connected, but the server is not producing a video signal.
     case noSignal
@@ -53,20 +52,8 @@ final class ConsoleLaunchController: NSObject {
     /// off-screen window.
     private var auxiliaryWindows: [NSWindow] = []
 
-    /// Guards against starting the viewer twice.
-    ///
-    /// A second `connectRPViewer()` call tears down the first session (the page ends up
-    /// with sockets closing at 1006), and `didFinish` can fire more than once.
-    private var hasStartedViewer = false
-
-    /// Viewer pages opened after the first one.
-    ///
-    /// The viewer re-opens itself once the session is established, and it is that second
-    /// window that reports `bLaunchViewer = true` and receives video frames. The first
-    /// window renders the toolbar but never connects, which is what produced a blank
-    /// console.
-    private var viewerCandidates: [WKWebView] = []
-    private var isPromoted = false
+    private var released = false
+    private var didOpenViewer = false
 
     /// Called when the viewer web view exists and can be displayed.
     var onViewerCreated: ((WKWebView) -> Void)?
@@ -83,6 +70,11 @@ final class ConsoleLaunchController: NSObject {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: ConsolePageBridge.observationScript,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        ))
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init()
         webView.navigationDelegate = self
@@ -97,7 +89,8 @@ final class ConsoleLaunchController: NSObject {
     // MARK: - Launch
 
     func launch() {
-        setPhase(.loggingIn)
+        guard !released else { return }
+        onPhaseChange?(.loggingIn)
         guard let base = profile.baseURL else {
             setPhase(.failed("连接配置无效。"))
             return
@@ -106,31 +99,40 @@ final class ConsoleLaunchController: NSObject {
     }
 
     private func setPhase(_ new: ConsoleLaunchPhase) {
+        guard !released else { return }
+        guard phase != new else { return }
         phase = new
         onPhaseChange?(new)
     }
 
     /// Ends the console session.
     func release() {
-        hasStartedViewer = false
-        isPromoted = false
-        viewerCandidates.removeAll()
+        released = true
         for window in auxiliaryWindows {
-            window.orderOut(nil)
+            (window.contentView as? WKWebView)?.stopLoading()
+            window.contentView = nil
+            window.close()
         }
         auxiliaryWindows.removeAll()
-        viewerWebView?.evaluateJavaScript("try { closeMe(); } catch (e) {}") { _, _ in }
-        viewerWebView?.stopLoading()
+        if let viewer = viewerWebView {
+            viewer.stopLoading()
+            viewer.evaluateJavaScript("try { disconnectKVM(); } catch (e) {}") { _, _ in
+                viewer.loadHTMLString("<html></html>", baseURL: nil)
+            }
+        }
         viewerWebView?.removeFromSuperview()
         viewerWebView = nil
-        webView.evaluateJavaScript("try { const x = new XMLHttpRequest(); x.open('GET','/data/logout',true); x.send(null); } catch (e) {}") { _, _ in }
         webView.stopLoading()
+        webView.callAsyncJavaScript("try { await fetch('/data/logout', {credentials: 'same-origin'}); } catch (e) {}",
+                                    arguments: [:], in: nil, in: .page) { [host = webView] _ in
+            host.loadHTMLString("<html></html>", baseURL: nil)
+        }
     }
 
     // MARK: - Login
 
     private func submitLogin() {
-        guard !didSubmitLogin else { return }
+        guard !released, !didSubmitLogin else { return }
         didSubmitLogin = true
         let script = """
         const xhr = (m, u, b) => new Promise((resolve) => {
@@ -159,6 +161,7 @@ final class ConsoleLaunchController: NSObject {
     }
 
     private func handleLogin(_ json: String) {
+        guard !released else { return }
         guard let data = json.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             setPhase(.failed("登录响应无法解析。"))
@@ -187,6 +190,8 @@ final class ConsoleLaunchController: NSObject {
 
     /// Reads the values the viewer URL needs, then opens it as a popup.
     private func openViewer() {
+        guard !released, !didOpenViewer else { return }
+        didOpenViewer = true
         let script = """
         const xhr = (url, headers) => new Promise((resolve) => {
           const x = new XMLHttpRequest();
@@ -222,6 +227,7 @@ final class ConsoleLaunchController: NSObject {
     }
 
     private func buildAndOpen(_ json: String) {
+        guard !released else { return }
         guard let data = json.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             setPhase(.failed("控制台参数无法解析。"))
@@ -242,6 +248,7 @@ final class ConsoleLaunchController: NSObject {
         var components = URLComponents()
         components.scheme = "https"
         components.host = profile.host
+        components.port = profile.port
         components.path = "/virtualconsolehtml5.html"
         components.queryItems = [
             URLQueryItem(name: "ipAddr", value: profile.host),
@@ -264,174 +271,43 @@ final class ConsoleLaunchController: NSObject {
             setPhase(.failed("无法构造控制台地址。"))
             return
         }
-        webView.evaluateJavaScript("window.open('\(url.absoluteString)', '_blank', 'width=1280,height=800');") { [weak self] _, error in
+        webView.evaluateJavaScript("window.open('\(url.absoluteString)', '_blank', 'width=1280,height=800'); void 0;") { [weak self] _, error in
             if let error {
                 self?.setPhase(.failed("无法打开控制台窗口：\(error.localizedDescription)"))
             }
         }
     }
 
-    /// Starts the viewer, which is what actually opens the video socket.
-    ///
-    /// `launchKVM` sizes the canvas from `canvasParentDiv.clientWidth/Height`. That
-    /// element is still 0×0 right after the popup finishes loading, because SwiftUI has
-    /// not laid the container out yet, so starting immediately produced a 0×0 canvas
-    /// and a blank console. The call is therefore delayed until the container reports a
-    /// usable size.
-    private func startViewer(in viewer: WKWebView) {
-        guard !hasStartedViewer else { return }
-        hasStartedViewer = true
-        setPhase(.connecting)
-        // NOTE: this body is evaluated *inside* a function by `callAsyncJavaScript`,
-        // so wrapping it in an IIFE would discard the return value. Return directly.
-        let script = """
-          if (typeof launchKVM !== 'function') { return 'no-launchKVM'; }
-          var holder = document.getElementById('canvasParentDiv');
-          if (!holder) { return 'no-canvas-holder'; }
-          // Do NOT restyle canvasParentDiv: the page lays out its own toolbar and
-          // canvas area, and overriding the size pushed the canvas outside the visible
-          // region (a blank white window). Only require that layout has happened.
-          var w = holder.clientWidth;
-          var h = holder.clientHeight;
-          if (!(w > 0 && h > 0)) { return 'zero-size'; }
-
-          // launchKVM() is used rather than calling the RPViewer setters directly: it is
-          // the only path that registers the ~20 registerRP*Callback handlers the
-          // viewer's state machine needs. Without them the socket opens and is dropped
-          // with code 1006 and the session never reports RUNNING.
-          //
-          // It must be called exactly once: the function flips its module-level
-          // bLaunchViewer flag and a second call tears the session down instead.
-          launchKVM(userArg, passArg, String(portArg), hostArg);
-          return 'started:' + w + 'x' + h;
-        """
-
-        let arguments: [String: Any] = [
-            "userArg": profile.username,
-            "passArg": password,
-            "portArg": kvmPort,
-            "hostArg": profile.host,
-        ]
-
-        // Retry until the page reports a non-zero viewport, then start once.
-        func attempt(_ remaining: Int) {
-            viewer.evaluateJavaScript("JSON.stringify({w: window.innerWidth, h: window.innerHeight})") { [weak self] sizeResult, _ in
-                guard let self else { return }
-                let size = (sizeResult as? String) ?? ""
-                let usable = !size.contains("\"w\":0") && !size.isEmpty && size != "null"
-                guard usable || remaining <= 0 else {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                        attempt(remaining - 1)
-                    }
-                    return
-                }
-                viewer.callAsyncJavaScript(script, arguments: arguments, in: nil, in: .page) { result in
-                    switch result {
-                    case let .success(value):
-                        if let text = value as? String, text.hasPrefix("started") {
-                            self.pollForFrames(in: viewer, remaining: 40)
-                        } else {
-                            self.setPhase(.failed("启动控制台失败：\(value as? String ?? "未知错误")"))
-                        }
-                    case let .failure(error):
-                        self.setPhase(.failed("启动控制台失败：\(error.localizedDescription)"))
-                    }
-                }
-            }
-        }
-        attempt(25)
-    }
-
-    /// Reports whether the server is actually sending video.
-    ///
-    /// A running session with no picture means the iDRAC has no signal to capture, not
-    /// that the viewer failed - the two need very different next steps, so the status
-    /// line distinguishes them.
-    private func detectVideoSignal(in viewer: WKWebView) {
-        let script = """
-        (function () {
-          var canvas = document.getElementById('kvmCanvas');
-          var text = document.body ? document.body.innerText : '';
-          var noSignal = /无信号|no[ ]*signal/i.test(text);
-          return JSON.stringify({
-            noSignal: noSignal,
-            w: canvas ? canvas.width : 0,
-            h: canvas ? canvas.height : 0
-          });
-        })();
-        """
-        viewer.evaluateJavaScript(script) { [weak self] result, _ in
-            guard let self, let text = result as? String, text.contains("\"noSignal\":true") else { return }
-            self.setPhase(.noSignal)
-        }
-    }
-
-    /// Promotes whichever viewer window actually reaches a running session.
-    ///
-    /// The viewer opens more than one window with the same URL; only the one whose
-    /// `bLaunchViewer` turns true has a live video session, so that is the one to show.
-    private func watchForLiveViewer() {
-        guard !isPromoted, !viewerCandidates.isEmpty else { return }
-        for candidate in viewerCandidates {
-            candidate.evaluateJavaScript("typeof bLaunchViewer !== 'undefined' && !!bLaunchViewer") { [weak self] result, _ in
-                guard let self, !self.isPromoted else { return }
-                if let live = result as? Bool, live {
-                    self.isPromoted = true
-                    self.viewerWebView = candidate
-                    self.onViewerCreated?(candidate)
+    /// Monitor the protocol continuously, including disconnects after a successful login.
+    private func observeViewer(_ viewer: WKWebView, attempts: Int = 0) {
+        guard !released, viewer === viewerWebView else { return }
+        viewer.evaluateJavaScript("JSON.stringify(window.__rackpilotConsoleState || {})") { [weak self, weak viewer] result, _ in
+            guard let self, let viewer, !self.released, viewer === self.viewerWebView else { return }
+            if let text = result as? String, let data = text.data(using: .utf8),
+               let state = try? JSONDecoder().decode(ConsolePageState.self, from: data) {
+                if let message = state.failure {
+                    self.setPhase(.failed(message))
+                } else if state.running && state.noSignal {
+                    self.setPhase(.noSignal)
+                } else if state.running && state.hasVideo {
                     self.setPhase(.streaming)
-                    // The promoted view leaves an off-screen window, so give the page a
-                    // resize it can observe and take keyboard focus: without both, the
-                    // canvas keeps its old geometry and key events go nowhere.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                        candidate.window?.makeFirstResponder(candidate)
-                        candidate.evaluateJavaScript("window.dispatchEvent(new Event('resize'));")
-                    }
-                    self.detectVideoSignal(in: candidate)
+                } else if state.running {
+                    self.setPhase(.waitingForVideo)
+                } else if attempts >= 60 {
+                    self.setPhase(.failed("视频会话未连接，请检查远程控制权限、会话共享及证书。"))
+                } else {
+                    self.setPhase(.connecting)
                 }
+            } else if attempts >= 60 {
+                self.setPhase(.failed("无法读取控制台状态，请重新连接。"))
             }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
-            self.watchForLiveViewer()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak viewer] in
+                guard let viewer else { return }
+                self?.observeViewer(viewer, attempts: attempts + 1)
+            }
         }
     }
 
-    /// Watches the canvas until it receives a real frame.
-    ///
-    /// The viewer starts at the HTML default size and only grows once video data
-    /// arrives, so a canvas larger than that default is a reliable "frames flowing"
-    /// signal and lets the status line stop saying "connecting".
-    private func pollForFrames(in viewer: WKWebView, remaining: Int) {
-        guard remaining > 0 else {
-            setPhase(.failed("控制台已连接，但未收到画面数据。请确认 iDRAC 的远程控制已启用。"))
-            return
-        }
-        // The page sets bLaunchViewer = true only once the session is RUNNING, which is
-        // the reliable "picture is live" signal. Canvas size alone is misleading: it is
-        // already the right size before any frame arrives.
-        let script = """
-        (function () {
-          var c = document.getElementById('kvmCanvas');
-          return JSON.stringify({
-            running: (typeof bLaunchViewer !== 'undefined') ? !!bLaunchViewer : false,
-            w: c ? c.width : 0,
-            h: c ? c.height : 0,
-            sockets: (window.__rackpilotSocketStates || []).join(',')
-          });
-        })();
-        """
-        viewer.evaluateJavaScript(script) { [weak self] result, _ in
-            guard let self else { return }
-            let text = (result as? String) ?? ""
-            if text.contains("\"running\":true") {
-                self.setPhase(.streaming)
-                return
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                self.pollForFrames(in: viewer, remaining: remaining - 1)
-            }
-        }
-    }
 }
 
 // MARK: - WKNavigationDelegate
@@ -439,6 +315,7 @@ final class ConsoleLaunchController: NSObject {
 extension ConsoleLaunchController: WKNavigationDelegate {
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         MainActor.assumeIsolated {
+            guard !released else { return }
             let url = webView.url?.absoluteString ?? ""
             if webView === self.webView {
                 if url.contains("login.html") || url.contains("sclogin.html") {
@@ -451,8 +328,10 @@ extension ConsoleLaunchController: WKNavigationDelegate {
                 }
                 return
             }
-            // The popup finished loading; start the viewer.
-            startViewer(in: webView)
+            if webView === viewerWebView {
+                setPhase(.connecting)
+                observeViewer(webView)
+            }
         }
     }
 
@@ -506,22 +385,17 @@ extension ConsoleLaunchController: WKUIDelegate {
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
         MainActor.assumeIsolated {
-            let url = navigationAction.request.url?.absoluteString ?? ""
-            let child = WKWebView(frame: webView.bounds, configuration: configuration)
+            guard !released else { return nil }
+            // Only the viewer page belongs in the console. The certificate popup is
+            // a separate origin and must never be promoted based on a launch flag.
+            let child = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 800), configuration: configuration)
             child.navigationDelegate = self
             child.uiDelegate = self
-            if viewerWebView == nil {
+            if navigationAction.request.url?.path == "/virtualconsolehtml5.html", viewerWebView == nil {
                 viewerWebView = child
                 onViewerCreated?(child)
                 return child
             }
-            // A second viewer page is a candidate for the live session; park it but keep
-            // watching it.
-            if url.contains("virtualconsolehtml5.html") {
-                viewerCandidates.append(child)
-                watchForLiveViewer()
-            }
-
             // Cap the parked windows: the viewer occasionally re-opens itself, and
             // without a limit every cycle would leave another window behind.
             guard auxiliaryWindows.count < 4 else {
@@ -540,6 +414,7 @@ extension ConsoleLaunchController: WKUIDelegate {
                 backing: .buffered,
                 defer: false
             )
+            auxWindow.isReleasedWhenClosed = false
             auxWindow.contentView = child
             auxWindow.orderFront(nil)
             auxiliaryWindows.append(auxWindow)

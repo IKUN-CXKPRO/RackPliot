@@ -18,6 +18,7 @@ struct ConsoleWindowHost: View {
     @StateObject private var model = ConsoleWindowModel()
     @State private var zoom: CGFloat = 1.0
     @State private var isFullScreen = false
+    @State private var confirmCtrlAltDelete = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -26,12 +27,22 @@ struct ConsoleWindowHost: View {
             content
         }
         .frame(minWidth: 1024, minHeight: 720)
+        .task(id: environment.selectedProfile?.id) {
+            if environment.isConnected, let profile = environment.selectedProfile {
+                model.start(profile: profile, password: environment.sessionPassword ?? "")
+            }
+        }
         .onDisappear { model.release() }
+        .confirmationDialog("发送 Ctrl+Alt+Delete？", isPresented: $confirmCtrlAltDelete) {
+            Button("发送", role: .destructive) { model.sendCtrlAltDelete() }
+        } message: {
+            Text("此组合键可能使服务器操作系统重启，具体行为取决于主机设置。")
+        }
     }
 
     @ViewBuilder
     private var content: some View {
-        if environment.isConnected, let profile = environment.selectedProfile {
+        if environment.isConnected {
             ZStack {
                 // The host web view stays in the hierarchy: removing it would break the
                 // popup's opener relationship and stop the console.
@@ -50,9 +61,7 @@ struct ConsoleWindowHost: View {
                             .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .task(id: profile.id) {
-                        model.start(profile: profile, password: environment.sessionPassword ?? "")
-                    }
+
                 }
             }
         } else {
@@ -86,10 +95,10 @@ struct ConsoleWindowHost: View {
 
             Divider().frame(height: 18)
 
-            Button { model.sendCtrlAltDelete() } label: {
+            Button { confirmCtrlAltDelete = true } label: {
                 Label("Ctrl+Alt+Delete", systemImage: "keyboard")
             }
-            .disabled(model.viewerWebView == nil)
+            .disabled(!model.canSendKeys)
 
             Button { toggleFullScreen() } label: {
                 Label(isFullScreen ? "退出全屏" : "全屏", systemImage: "arrow.up.left.and.arrow.down.right")
@@ -118,17 +127,14 @@ struct ConsoleWindowHost: View {
 final class ConsoleWindowModel: ObservableObject {
     @Published private(set) var viewerWebView: WKWebView?
     @Published private(set) var statusText = "准备中…"
+    @Published private(set) var canSendKeys = false
 
     private var controller: ConsoleLaunchController?
-    private var hostWebViewStorage: WKWebView?
+    @Published private var hostWebViewStorage: WKWebView?
+    private let emptyHostWebView = WKWebView(frame: .zero)
 
     /// Hidden host web view; must stay attached while the console is open.
-    var hostWebView: WKWebView {
-        if let hostWebViewStorage { return hostWebViewStorage }
-        let placeholder = WKWebView(frame: .zero)
-        hostWebViewStorage = placeholder
-        return placeholder
-    }
+    var hostWebView: WKWebView { hostWebViewStorage ?? emptyHostWebView }
 
     func start(profile: ConnectionProfile, password: String) {
         release()
@@ -138,10 +144,12 @@ final class ConsoleWindowModel: ObservableObject {
 
         controller.onPhaseChange = { [weak self] phase in
             guard let self else { return }
+            self.canSendKeys = phase == .streaming || phase == .noSignal || phase == .waitingForVideo
             switch phase {
             case .loggingIn: self.statusText = "正在登录 iDRAC Web…"
             case .openingViewer: self.statusText = "正在打开控制台窗口…"
             case .connecting: self.statusText = "正在连接视频会话…"
+            case .waitingForVideo: self.statusText = "视频会话已建立，等待画面…"
             case .streaming: self.statusText = "控制台已连接"
             case .noSignal: self.statusText = "控制台已连接，但服务器没有视频信号输出"
             case let .failed(message): self.statusText = message
@@ -161,19 +169,9 @@ final class ConsoleWindowModel: ObservableObject {
 
     func sendCtrlAltDelete() {
         guard let viewer = viewerWebView else { return }
-        let script = """
-        (function () {
-          const target = document.querySelector('canvas') || document.body;
-          const fire = (type) => target.dispatchEvent(new KeyboardEvent(type, {
-            key: 'Delete', code: 'Delete', keyCode: 46, which: 46,
-            ctrlKey: true, altKey: true, bubbles: true, cancelable: true
-          }));
-          fire('keydown');
-          fire('keyup');
-          return true;
-        })();
-        """
-        viewer.evaluateJavaScript(script) { _, _ in }
+        viewer.evaluateJavaScript(ConsolePageBridge.ctrlAltDeleteScript) { [weak self] _, error in
+            if error != nil { self?.statusText = "按键发送失败，请检查控制台是否已连接或处于只读模式。" }
+        }
     }
 
     func release() {
@@ -182,6 +180,7 @@ final class ConsoleWindowModel: ObservableObject {
         hostWebViewStorage = nil
         viewerWebView = nil
         statusText = "已断开"
+        canSendKeys = false
     }
 }
 
@@ -222,6 +221,7 @@ struct ConsoleViewerContainer: NSViewRepresentable {
         webView.frame = container.bounds
         container.addSubview(webView)
         webView.pageZoom = zoom
+        DispatchQueue.main.async { webView.window?.makeFirstResponder(webView) }
         return container
     }
 
@@ -230,7 +230,12 @@ struct ConsoleViewerContainer: NSViewRepresentable {
         if webView.superview !== nsView {
             webView.autoresizingMask = [.width, .height]
             webView.frame = nsView.bounds
+            nsView.subviews.forEach { $0.removeFromSuperview() }
             nsView.addSubview(webView)
+            DispatchQueue.main.async {
+                webView.window?.makeFirstResponder(webView)
+                webView.evaluateJavaScript("window.dispatchEvent(new Event('resize')); void 0;")
+            }
         }
         webView.frame = nsView.bounds
     }
