@@ -29,6 +29,8 @@ enum ConsoleLaunchPhase: Equatable {
     case openingViewer
     case connecting
     case streaming
+    /// Connected, but the server is not producing a video signal.
+    case noSignal
     case failed(String)
 }
 
@@ -340,6 +342,30 @@ final class ConsoleLaunchController: NSObject {
         attempt(25)
     }
 
+    /// Reports whether the server is actually sending video.
+    ///
+    /// A running session with no picture means the iDRAC has no signal to capture, not
+    /// that the viewer failed - the two need very different next steps, so the status
+    /// line distinguishes them.
+    private func detectVideoSignal(in viewer: WKWebView) {
+        let script = """
+        (function () {
+          var canvas = document.getElementById('kvmCanvas');
+          var text = document.body ? document.body.innerText : '';
+          var noSignal = /无信号|no\s*signal/i.test(text);
+          return JSON.stringify({
+            noSignal: noSignal,
+            w: canvas ? canvas.width : 0,
+            h: canvas ? canvas.height : 0
+          });
+        })();
+        """
+        viewer.evaluateJavaScript(script) { [weak self] result, _ in
+            guard let self, let text = result as? String, text.contains("\"noSignal\":true") else { return }
+            self.setPhase(.noSignal)
+        }
+    }
+
     /// Promotes whichever viewer window actually reaches a running session.
     ///
     /// The viewer opens more than one window with the same URL; only the one whose
@@ -354,6 +380,7 @@ final class ConsoleLaunchController: NSObject {
                     self.viewerWebView = candidate
                     self.onViewerCreated?(candidate)
                     self.setPhase(.streaming)
+                    self.detectVideoSignal(in: candidate)
                 }
             }
         }

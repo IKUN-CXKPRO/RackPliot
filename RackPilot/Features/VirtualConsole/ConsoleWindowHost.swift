@@ -143,6 +143,7 @@ final class ConsoleWindowModel: ObservableObject {
             case .openingViewer: self.statusText = "正在打开控制台窗口…"
             case .connecting: self.statusText = "正在连接视频会话…"
             case .streaming: self.statusText = "控制台已连接"
+            case .noSignal: self.statusText = "控制台已连接，但服务器没有视频信号输出"
             case let .failed(message): self.statusText = message
             }
         }
