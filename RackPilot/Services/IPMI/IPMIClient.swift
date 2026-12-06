@@ -122,11 +122,14 @@ actor IPMIClient {
     private let username: String
     private let password: String
     private let toolPath: String?
+    /// RMCP+ port; 623 unless a forward publishes another.
+    private let port: Int
 
-    init(host: String, username: String, password: String) {
+    init(host: String, username: String, password: String, port: Int = 623) {
         self.host = host
         self.username = username
         self.password = password
+        self.port = port
         self.toolPath = Self.resolveToolPath()
     }
 
@@ -196,7 +199,9 @@ actor IPMIClient {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: toolPath)
-        process.arguments = ["-I", "lanplus", "-H", host, "-U", username, "-E"] + arguments
+        process.arguments = [
+            "-I", "lanplus", "-H", host, "-p", String(port), "-U", username, "-E",
+        ] + arguments
 
         var environment = ProcessInfo.processInfo.environment
         environment["IPMI_PASSWORD"] = password

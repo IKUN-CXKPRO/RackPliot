@@ -20,6 +20,13 @@ struct ConnectionProfile: Codable, Identifiable, Hashable, Sendable {
     /// different public ports (for example 443→23145 and 22→22145), and using the HTTPS
     /// port for SSH would fail.
     var sshPort: Int = 22
+    /// Port carrying the HTML5 console video WebSocket.
+    ///
+    /// The device reports its own value (10203), but a forwarded setup may publish a
+    /// different public port, so the reachable port is configured here instead.
+    var consolePort: Int = 10203
+    /// IPMI (RMCP+) port, UDP on the device side.
+    var ipmiPort: Int = 623
     var username: String
     var rememberPassword: Bool
     /// Use Redfish session auth (X-Auth-Token). Basic auth remains available as fallback.

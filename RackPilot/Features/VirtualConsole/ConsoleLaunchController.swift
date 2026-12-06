@@ -237,7 +237,9 @@ final class ConsoleLaunchController: NSObject {
         let tokenName = object["tokenName"] as? String ?? ""
         let tokenKey = object["tokenKey"] as? String ?? ""
         let aimSession = object["aimSession"] as? String ?? ""
-        kvmPort = object["kvmPort"] as? Int ?? 5900
+        // Prefer the configured port: behind a port forward the reachable public port
+        // differs from the value the device reports for its own interface.
+        kvmPort = profile.consolePort > 0 ? profile.consolePort : (object["kvmPort"] as? Int ?? 10203)
         hostName = object["hostName"] as? String ?? ""
 
         guard !st2.isEmpty, !aimSession.isEmpty else {

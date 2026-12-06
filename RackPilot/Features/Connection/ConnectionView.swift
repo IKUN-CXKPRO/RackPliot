@@ -90,15 +90,20 @@ struct ConnectionView: View {
                 TextField("名称（可选）", text: $draft.name)
                 TextField("iDRAC 地址", text: $draft.host)
                     .textContentType(.URL)
+                // Four independent ports: a forwarded setup publishes each iDRAC service
+                // on its own public port, so they cannot be derived from one another.
+                Text("端口")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 HStack(spacing: 10) {
-                    TextField("HTTPS 端口", value: $draft.port, format: .number)
-                        .frame(width: 110)
-                    TextField("SSH 端口", value: $draft.sshPort, format: .number)
-                        .frame(width: 110)
-                    Text("端口转发时分别映射 443 和 22")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    LabeledNumberField(title: "HTTPS", value: $draft.port)
+                    LabeledNumberField(title: "SSH", value: $draft.sshPort)
+                    LabeledNumberField(title: "控制台", value: $draft.consolePort)
+                    LabeledNumberField(title: "IPMI", value: $draft.ipmiPort)
                 }
+                Text("默认 443 / 22 / 10203 / 623（IPMI 为 UDP）。端口转发时按实际映射填写。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 TextField("用户名", text: $draft.username)
                     .textContentType(.username)
                 SecureField("密码", text: $password)
@@ -176,5 +181,22 @@ struct ConnectionView: View {
         if profile.name.isEmpty { profile.name = profile.host }
         environment.upsert(profile, password: profile.rememberPassword ? password : nil)
         await environment.connect(profile: profile, password: password)
+    }
+}
+
+
+/// Small labelled numeric field used for the four service ports.
+private struct LabeledNumberField: View {
+    let title: String
+    @Binding var value: Int
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            TextField(title, value: $value, format: .number)
+                .frame(width: 90)
+        }
     }
 }

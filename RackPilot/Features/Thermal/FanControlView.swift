@@ -271,7 +271,12 @@ final class FanControlViewModel: ObservableObject {
 
     func start(profile: ConnectionProfile?, password: String) async {
         guard let profile else { return }
-        let client = IPMIClient(host: profile.host, username: profile.username, password: password)
+        let client = IPMIClient(
+            host: profile.host,
+            username: profile.username,
+            password: password,
+            port: profile.ipmiPort
+        )
         self.client = client
         isToolAvailable = await client.isAvailable
         guard isToolAvailable else { return }
