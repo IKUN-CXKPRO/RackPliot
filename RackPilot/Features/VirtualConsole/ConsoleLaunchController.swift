@@ -275,13 +275,12 @@ final class ConsoleLaunchController: NSObject {
           if (typeof launchKVM !== 'function') { return 'no-launchKVM'; }
           var holder = document.getElementById('canvasParentDiv');
           if (!holder) { return 'no-canvas-holder'; }
-          var w = holder.clientWidth > 0 ? holder.clientWidth : window.innerWidth;
-          var h = holder.clientHeight > 0 ? holder.clientHeight : (window.innerHeight - 60);
+          // Do NOT restyle canvasParentDiv: the page lays out its own toolbar and
+          // canvas area, and overriding the size pushed the canvas outside the visible
+          // region (a blank white window). Only require that layout has happened.
+          var w = holder.clientWidth;
+          var h = holder.clientHeight;
           if (!(w > 0 && h > 0)) { return 'zero-size'; }
-          // Size the container first: launchKVM reads canvasParentDiv's client size to
-          // configure the canvas, and it is 0x0 until the container is laid out.
-          holder.style.width = w + 'px';
-          holder.style.height = h + 'px';
 
           // launchKVM() is used rather than calling the RPViewer setters directly: it is
           // the only path that registers the ~20 registerRP*Callback handlers the
