@@ -352,7 +352,7 @@ final class ConsoleLaunchController: NSObject {
         (function () {
           var canvas = document.getElementById('kvmCanvas');
           var text = document.body ? document.body.innerText : '';
-          var noSignal = /无信号|no\s*signal/i.test(text);
+          var noSignal = /无信号|no[ ]*signal/i.test(text);
           return JSON.stringify({
             noSignal: noSignal,
             w: canvas ? canvas.width : 0,
