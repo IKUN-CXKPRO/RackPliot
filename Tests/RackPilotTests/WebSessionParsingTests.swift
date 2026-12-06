@@ -8,6 +8,7 @@
 //
 
 import XCTest
+@testable import RackPilot
 
 final class WebSessionParsingTests: XCTestCase {
 
